@@ -1,0 +1,23 @@
+# Socket activation is what makes "the daemon is always there" true without
+# keeping it resident. systemd owns this socket for the whole session, so a
+# client that connects while siphond is still starting is queued by the kernel
+# rather than refused -- which is why no client ever has to tell the user to
+# launch anything first.
+#
+# Installed by scripts/install.sh into ~/.config/systemd/user/.
+
+[Unit]
+Description=siphon download engine socket
+Documentation=https://github.com/mKonic/siphon
+
+[Socket]
+# Must match proto::socket_path(). %t is $XDG_RUNTIME_DIR.
+ListenStream=%t/siphon/sock
+SocketMode=0600
+DirectoryMode=0700
+# One instance, not one per connection: the daemon holds the downloads and
+# several clients talk to the same table.
+Accept=no
+
+[Install]
+WantedBy=sockets.target

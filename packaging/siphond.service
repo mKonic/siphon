@@ -1,0 +1,47 @@
+# The download engine. Normally started by siphond.socket on the first client
+# connection rather than at login, so nothing runs while nothing is downloading.
+#
+# Installed by scripts/install.sh into ~/.config/systemd/user/.
+
+[Unit]
+Description=siphon download engine
+Documentation=https://github.com/mKonic/siphon
+Requires=siphond.socket
+After=siphond.socket network.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/siphond
+# stderr is the log; journald stamps and rotates it. A second log file would be
+# a worse copy of that. `journalctl --user -u siphond -f` to follow it.
+StandardError=journal
+Environment=SIPHON_LOG=info
+
+# SIGTERM pauses every transfer and writes its control file, which can take a
+# moment on a busy machine. Killing it early is how a 40 GB download loses the
+# last few seconds of progress it had already earned.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# A download manager writes files the user asked for and talks to the network.
+# It has no business anywhere else.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# ...except the places downloads and state legitimately go.
+ReadWritePaths=%h/Downloads %h/.local/state/siphon
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=default.target

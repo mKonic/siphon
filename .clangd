@@ -1,0 +1,9 @@
+# premake's gmake2 action does not emit compile_commands.json, and the flags
+# every translation unit needs are the same three, so telling clangd directly is
+# less machinery than wiring up bear.
+CompileFlags:
+  Add:
+    - -std=c++23
+    - -I.
+    - -Ivendor/json
+  Compiler: g++

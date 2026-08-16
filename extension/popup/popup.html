@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>siphon</h1>
+    <span id="status" class="status status--unknown">checking…</span>
+  </header>
+
+  <!-- Shown only when siphond is not reachable. The whole architecture exists
+       so this is rare, but when it happens it must say what to do rather than
+       just showing an empty list. -->
+  <section id="offline" hidden>
+    <p id="offline-reason">siphond is not running.</p>
+    <p class="hint">Start it with <code>systemctl --user start siphond</code>,
+       or run <code>siphond</code> in a terminal to watch it.</p>
+  </section>
+
+  <section id="add">
+    <input id="url" type="url" placeholder="Paste a URL to download" spellcheck="false">
+    <button id="add-button">Add</button>
+  </section>
+  <!-- Hidden unless the daemon reported a usable yt-dlp. A checkbox that always
+       fails is worse than no checkbox. -->
+  <label id="media-row" class="hint" hidden>
+    <input id="media" type="checkbox">
+    This is a media page — hand it to yt-dlp
+  </label>
+
+  <ul id="tasks"></ul>
+  <p id="empty" class="hint" hidden>Nothing downloading.</p>
+
+  <footer>
+    <span id="versions"></span>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

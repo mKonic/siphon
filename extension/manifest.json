@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "siphon",
+  "description": "Download with siphon instead of Chrome: several connections, resumable, and it keeps your session so authenticated downloads work.",
+  "version": "0.0.1",
+  "version_name": "unknown",
+  "minimum_chrome_version": "105",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuyrj8Bvsar36yoyUgLMKmg/dh0t1foJrXqdsTzSIxH7neKRTLa5ez+dhdO88ERNR7liXcAPUlSUeXZL91yF5AVXssJTHBmSZbyHT99b27/5STxFLaCLyxZVYz2i4uYO1VmBJdjA0dYu6odvLEVxe4ESFecXtS4njAB8eXnf8rAhSafLN34Mz4xTMcDLxpsk91ZELpbNVH/YDJkJaRY3wkSWnYprwMOSHqjo06CeUG3pEnmUPFxwNwm4z1Jnuaz9qI0BGGigbsyNsHxJ9ivIox3EcaxSZGrxuLorRdLgWPWoy2Dq/H810p0bmF1VNogcXniSRpzWAysa9ASeJCWM/7QIDAQAB",
+  "permissions": [
+    "downloads",
+    "nativeMessaging",
+    "webRequest",
+    "cookies",
+    "contextMenus",
+    "notifications",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background/service-worker.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

@@ -1,0 +1,156 @@
+/* Follows whatever the browser is set to, because a popup that is the only
+   bright rectangle on a dark desktop is the thing people complain about. */
+:root {
+  --bg: #ffffff;
+  --fg: #18181b;
+  --muted: #71717a;
+  --line: #e4e4e7;
+  --accent: #2563eb;
+  --ok: #16a34a;
+  --bad: #dc2626;
+  --track: #f4f4f5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #18181b;
+    --fg: #f4f4f5;
+    --muted: #a1a1aa;
+    --line: #3f3f46;
+    --accent: #60a5fa;
+    --ok: #4ade80;
+    --bad: #f87171;
+    --track: #27272a;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  width: 380px;
+  margin: 0;
+  padding: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.status { font-size: 11px; }
+.status--ok { color: var(--ok); }
+.status--bad { color: var(--bad); }
+.status--unknown { color: var(--muted); }
+
+#offline {
+  padding: 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+#offline p { margin: 0 0 6px; }
+#offline p:last-child { margin-bottom: 0; }
+
+.hint { color: var(--muted); font-size: 12px; }
+
+code {
+  font-family: ui-monospace, "JetBrains Mono", Menlo, monospace;
+  font-size: 11px;
+  background: var(--track);
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+#add { display: flex; gap: 6px; margin-bottom: 10px; }
+
+#url {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+#url:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+button {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--track);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+
+#tasks { list-style: none; margin: 0; padding: 0; }
+
+.task {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.task__top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.task__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task__state { color: var(--muted); font-size: 11px; white-space: nowrap; }
+
+.bar {
+  height: 4px;
+  margin: 6px 0 4px;
+  border-radius: 2px;
+  background: var(--track);
+  overflow: hidden;
+}
+.bar__fill { height: 100%; background: var(--accent); transition: width 0.2s; }
+.bar__fill--done { background: var(--ok); }
+.bar__fill--bad { background: var(--bad); }
+
+.task__meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.task__actions { display: flex; gap: 4px; }
+.task__actions button { padding: 1px 6px; font-size: 11px; }
+
+.task__error { color: var(--bad); font-size: 11px; margin-top: 2px; }
+
+footer {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
