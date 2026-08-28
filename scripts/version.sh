@@ -32,6 +32,7 @@
 #   ./scripts/version.sh code         -> "10001"
 #   ./scripts/version.sh name         -> "abc1234"
 #   ./scripts/version.sh manifest     -> "1.0.1"      (Chrome manifest version)
+#   ./scripts/version.sh pkgver       -> "0.0.1.r0.gabc1234"   (pacman)
 #   ./scripts/version.sh header PATH  -> writes a C++ header, only if changed
 set -euo pipefail
 
@@ -73,6 +74,31 @@ manifest_version() {
     fi
 }
 
+# The same version in the form pacman orders upgrades by. A pkgver may not
+# contain '-' (that separates pkgrel) or ':' (that separates epoch), so the
+# describe string is rewritten into the Arch VCS convention:
+#
+#   v0.0.1              -> 0.0.1
+#   v0.0.1-12-gabc1234  -> 0.0.1.r12.gabc1234
+#   abc1234             -> 0.0.0.r41.gabc1234    (before the first tag)
+#
+# Ordering still holds across all three: pacman compares component by component,
+# and r12 sorts after r0.
+pkgver_version() {
+    local d="$name"
+    if [ "$d" = "unknown" ]; then echo "0.0.0.r0.gunknown"; return; fi
+    d="${d%-dirty}"
+    if [[ "$d" =~ ^v?([0-9][^-]*)-([0-9]+)-(g[0-9a-f]+)$ ]]; then
+        echo "${BASH_REMATCH[1]}.r${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+    elif [[ "$d" =~ ^v?([0-9].*)$ ]]; then
+        echo "${BASH_REMATCH[1]//-/.}"
+    else
+        # No tag anywhere yet: describe gave a bare hash, so the commit count is
+        # the only ordering available.
+        echo "0.0.0.r${commits}.g${d}"
+    fi
+}
+
 # Write a header only when its contents actually change. Rewriting it every
 # build would make every build a full rebuild of everything that includes it.
 write_header() {
@@ -98,9 +124,10 @@ case "${1:-both}" in
     name)     echo "$name" ;;
     both)     echo "$code $name" ;;
     manifest) manifest_version ;;
+    pkgver)   pkgver_version ;;
     header)
         [ $# -ge 2 ] || { echo "usage: $0 header PATH" >&2; exit 2; }
         write_header "$2"
         ;;
-    *) echo "usage: $0 [code|name|both|manifest|header PATH]" >&2; exit 2 ;;
+    *) echo "usage: $0 [code|name|both|manifest|pkgver|header PATH]" >&2; exit 2 ;;
 esac
