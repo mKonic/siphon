@@ -51,10 +51,40 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <unistd.h>
-#include <errno.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <errno.h>
+#  include <unistd.h>
+#endif
 
 namespace siphon::proto {
+
+// --- the thing frames are read from and written to ---------------------------
+//
+// A file descriptor on Linux and a kernel object HANDLE on Windows. It lives
+// here, in the one header every artifact already includes, rather than in
+// core/platform: this header is header-only and depends on nothing, and giving
+// it a `#include "core/..."` would be the first crack in that. siphon-host is
+// the reason -- it is deliberately a tiny binary that links almost nothing, and
+// what it does is move frames between two handles.
+//
+// -1 is the invalid value on both: INVALID_HANDLE_VALUE is (HANDLE)-1, and
+// INVALID_SOCKET is (SOCKET)~0, which is also -1 once it is an intptr_t. So one
+// constant covers named pipes, sockets and descriptors alike.
+#ifdef _WIN32
+using Handle = std::intptr_t;
+#else
+using Handle = int;
+#endif
+inline constexpr Handle kInvalidHandle = -1;
 
 // --- protocol version -------------------------------------------------------
 //
@@ -112,8 +142,16 @@ namespace siphon::proto {
 //         the engine about them. The digest is what makes that safe: with
 //         several origins filling one file, "did every one of them serve the
 //         same bytes" stops being rhetorical.
+// v1.9.0: `clear` forgets every finished task at once, and `reveal` shows a
+//         task's file in the desktop's file manager. Both exist because the
+//         browser half cannot do them: a popup can loop `remove` over what it
+//         last saw, but what it last saw is a second old and it would be
+//         deciding "finished" itself, and an extension cannot open a file
+//         manager at all. `reveal` deliberately takes a task id and never a
+//         path -- the path is the daemon's own record of where it put the file,
+//         so no client can talk it into opening something else.
 inline constexpr uint8_t kVersionMajor = 1;
-inline constexpr uint8_t kVersionMinor = 8;
+inline constexpr uint8_t kVersionMinor = 9;
 inline constexpr uint8_t kVersionPatch = 0;
 static_assert(kVersionMinor <= 9 && kVersionPatch <= 9,
               "roll over instead: .9 is followed by the next minor, not by .10");
@@ -147,6 +185,8 @@ enum class Feature : uint32_t {
     RetrySurvival,     // a dead connection is retried, and `retries` is reported
     PushedBytes,       // `add` kind:"push" + `push`: the client supplies the body
     Mirrors,           // `add` mirrors/sha256/metalink: several sources, verified
+    ClearFinished,     // `clear`: forget every finished task in one request
+    Reveal,            // `reveal`: show a task's file in the file manager
     Count
 };
 inline constexpr uint32_t kFeatureCount = (uint32_t)Feature::Count;
@@ -188,6 +228,16 @@ inline constexpr const char* kPause     = "pause";
 inline constexpr const char* kResume    = "resume";
 inline constexpr const char* kCancel    = "cancel";
 inline constexpr const char* kRemove    = "remove";
+// Forget every finished task in one request. Takes nothing; replies with the
+// ids it removed, so a client can reconcile without a second `list`. Running
+// and queued tasks are left alone -- "clear the list" has never meant "abandon
+// what is downloading", and a verb that did both would be the one destructive
+// thing in this protocol wearing the name of the harmless one.
+inline constexpr const char* kClear     = "clear";
+// Show a task's file to the user in whatever the desktop browses files with.
+// Takes "task" and no path: the daemon reveals what its own record says it
+// wrote, so a client cannot use this to open an arbitrary location.
+inline constexpr const char* kReveal    = "reveal";
 inline constexpr const char* kSubscribe = "subscribe";
 inline constexpr const char* kLimit     = "limit";
 // Re-supply the request context for a task that lost it across a restart.
@@ -201,46 +251,100 @@ inline constexpr const char* kPush = "push";
 // daemon -> client, unsolicited
 inline constexpr const char* kProgress  = "progress";
 inline constexpr const char* kTaskState = "task";
+// Tasks that are gone: carries "ids", an array. A `remove` or a `clear` from
+// one client is invisible to every other one without this -- a GUI left open
+// beside a browser kept drawing rows for downloads the extension had already
+// cleared, because the reply that lists them only ever reaches the client that
+// asked. It is a separate type rather than a "removed" value on kTaskState so
+// that a client which does not know it ignores the frame outright instead of
+// displaying a state it cannot name.
+inline constexpr const char* kTaskGone  = "task-gone";
 }  // namespace msg
 
-// --- socket location --------------------------------------------------------
+// --- where the daemon listens ------------------------------------------------
 //
-// $XDG_RUNTIME_DIR is a tmpfs the session owns, mode 0700, wiped at logout --
-// which is exactly the lifetime a control socket wants. Falling back to /tmp
+// On Linux: $XDG_RUNTIME_DIR is a tmpfs the session owns, mode 0700, wiped at
+// logout -- exactly the lifetime a control socket wants. Falling back to /tmp
 // would put a predictable path in a world-writable directory, so the fallback
 // is per-uid and the daemon still checks the peer's credentials.
+//
+// On Windows there is no such directory and no unix socket worth using: the
+// endpoint is a named pipe, whose name lives in a flat kernel namespace and
+// whose access control is an ACL on the pipe rather than a mode on a directory.
+// The name is per-user for the same reason the path is -- two people logged into
+// one machine must not land on the same daemon. See design/porting-windows.md
+// for why named pipes and not AF_UNIX-on-Winsock.
+//
+// The daemon, the CLI, the relay and the GUI all call this, so it is the single
+// place the two platforms disagree about what "the endpoint" is.
 inline std::string socket_path() {
+#ifdef _WIN32
+    // \\.\pipe\ is the only namespace a client can open by name. The username
+    // is appended rather than the SID: it is what a person sees in an error
+    // message, and the pipe's ACL -- not its name -- is what keeps other users
+    // out. Truncated to keep the whole name inside the 256-character limit.
+    char user[64] = "user";
+    DWORD len = sizeof(user);
+    ::GetUserNameA(user, &len);
+    return std::string("\\\\.\\pipe\\siphon-") + user;
+#else
     if (const char* rt = std::getenv("XDG_RUNTIME_DIR"); rt && *rt)
         return std::string(rt) + "/siphon/sock";
     return "/tmp/siphon-" + std::to_string(getuid()) + "/sock";
+#endif
 }
 
 // --- frame I/O --------------------------------------------------------------
-// Blocking, fd-based, and deliberately dumb. Both the stdio hop (Chrome) and
-// the socket hop use these. Partial reads and writes are the normal case on a
-// pipe, not an error, so every call loops.
+// Blocking, handle-based, and deliberately dumb. Both the stdio hop (Chrome)
+// and the control-endpoint hop use these. Partial reads and writes are the
+// normal case on a pipe, not an error, so every call loops.
+//
+// Windows note: ReadFile/WriteFile on a *blocking* handle is the direct
+// equivalent of read/write here, and both stdio and a synchronous named pipe
+// are blocking handles. The daemon's accept loop needs overlapped I/O and
+// therefore does not use these -- that asymmetry is on purpose and is described
+// in design/porting-windows.md. A broken pipe reports ERROR_BROKEN_PIPE from
+// ReadFile, which is the EOF case, not an error case.
 
 enum class FrameResult { Ok, Closed, Error, TooLarge };
 
-inline bool read_exact(int fd, void* buf, size_t len) {
+inline bool read_exact(Handle h, void* buf, size_t len) {
     auto* p = static_cast<uint8_t*>(buf);
     while (len > 0) {
-        ssize_t n = ::read(fd, p, len);
+#ifdef _WIN32
+        DWORD got = 0;
+        const DWORD want = (DWORD)(len > 0x10000000 ? 0x10000000 : len);
+        if (!::ReadFile((HANDLE)h, p, want, &got, nullptr)) return false;
+        if (got == 0) return false;                     // clean EOF
+        p += got;
+        len -= (size_t)got;
+#else
+        ssize_t n = ::read(h, p, len);
         if (n == 0) return false;                       // clean EOF
         if (n < 0) { if (errno == EINTR) continue; return false; }
         p += n;
         len -= (size_t)n;
+#endif
     }
     return true;
 }
 
-inline bool write_exact(int fd, const void* buf, size_t len) {
+inline bool write_exact(Handle h, const void* buf, size_t len) {
     const auto* p = static_cast<const uint8_t*>(buf);
     while (len > 0) {
-        ssize_t n = ::write(fd, p, len);
+#ifdef _WIN32
+        DWORD put = 0;
+        const DWORD want = (DWORD)(len > 0x10000000 ? 0x10000000 : len);
+        if (!::WriteFile((HANDLE)h, p, want, &put, nullptr)) return false;
+        if (put == 0) return false;
+        p += put;
+        len -= (size_t)put;
+#else
+        ssize_t n = ::write(h, p, len);
         if (n < 0) { if (errno == EINTR) continue; return false; }
         p += n;
         len -= (size_t)n;
+#endif
     }
     return true;
 }
@@ -248,24 +352,24 @@ inline bool write_exact(int fd, const void* buf, size_t len) {
 // Reads one frame into `out`. Closed is a normal end of stream, not a failure:
 // Chrome closes the port by closing stdin, and that is how a host learns to
 // exit.
-inline FrameResult read_frame(int fd, std::string& out,
+inline FrameResult read_frame(Handle h, std::string& out,
                               uint32_t max = kMaxFrame) {
     uint32_t len = 0;
-    if (!read_exact(fd, &len, sizeof(len))) return FrameResult::Closed;
+    if (!read_exact(h, &len, sizeof(len))) return FrameResult::Closed;
     if (len > max) return FrameResult::TooLarge;
     out.resize(len);
-    if (len && !read_exact(fd, out.data(), len)) return FrameResult::Error;
+    if (len && !read_exact(h, out.data(), len)) return FrameResult::Error;
     return FrameResult::Ok;
 }
 
 // One writev-shaped pair of writes rather than building a combined buffer --
 // the body can be large and copying it to prepend four bytes is pure waste.
-inline FrameResult write_frame(int fd, std::string_view body,
+inline FrameResult write_frame(Handle h, std::string_view body,
                                uint32_t max = kMaxFrame) {
     if (body.size() > max) return FrameResult::TooLarge;
     uint32_t len = (uint32_t)body.size();
-    if (!write_exact(fd, &len, sizeof(len))) return FrameResult::Error;
-    if (len && !write_exact(fd, body.data(), len)) return FrameResult::Error;
+    if (!write_exact(h, &len, sizeof(len))) return FrameResult::Error;
+    if (len && !write_exact(h, body.data(), len)) return FrameResult::Error;
     return FrameResult::Ok;
 }
 
