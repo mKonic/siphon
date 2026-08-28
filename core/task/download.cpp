@@ -838,6 +838,11 @@ Outcome Download::run(std::string& error) {
     const bool may_ramp = m_probe.ranges && m_spec.connections <= 0;
     if (!may_ramp) tuner.cannot_split();
     auto last_ramp = last_tick;
+    // The tuner is judged on the average over its own interval, not on the
+    // half-second sample the UI shows. A spot reading of a TCP flow varies by
+    // more than the threshold on its own, so comparing two of them decides the
+    // connection count by coin toss -- which is exactly what it used to do.
+    int64_t bytes_at_last_ramp = last_bytes;
 
     for (;;) {
         int running = 0;
@@ -871,6 +876,23 @@ Outcome Download::run(std::string& error) {
             if (status == 429 || status == 503) {
                 tuner.throttled((int)m_conns.size());
                 m_throttled = true;
+            }
+
+            // A connection that died having received nothing, while others are
+            // moving bytes, is not a broken link -- it is the server refusing
+            // this much concurrency without saying so. ash-speed.hetzner.com
+            // does exactly this: it accepts the TCP connection and then sends
+            // nothing until the 30s timeout, and only answers 429 once you push
+            // further. Retrying that connection reproduces it; the only thing
+            // that helps is asking for fewer.
+            if (!ok && conn->bytes_here == 0 && m_conns.size() > 1 &&
+                m_downloaded.load(std::memory_order_relaxed) > 0) {
+                if (++m_starved >= 2) {
+                    m_starved = 0;
+                    tuner.throttled((int)m_conns.size());
+                    LOG_INFO("connections are being starved rather than refused; "
+                             "asking for fewer");
+                }
             }
 
             const bool pushback = status == 429 || status == 503;
@@ -1017,23 +1039,52 @@ Outcome Download::run(std::string& error) {
         // anything.
         apply_rate_limit();
 
-        if (may_ramp && std::chrono::duration<double>(now - last_ramp).count() >= 2.0) {
-            last_ramp = now;
-            const double rate = m_rate.load(std::memory_order_relaxed);
-            switch (tuner.tick(rate, (int)m_conns.size())) {
-                case ConnectionTuner::Action::Add: {
-                    segment::Segment* seg = m_map->steal(m_spec.min_split);
-                    if (seg) add_connection(seg);
-                    else tuner.cannot_split();   // the file, not a policy, said stop
-                    break;
+        // The *reduction* half runs even when the connection count was pinned by
+        // the caller. A 429 is the server's instruction and it outranks a number
+        // a user typed: obeying it is the difference between a download that
+        // slows down and one that fails outright, which is what happened with
+        // `--connections 8` against a host that caps concurrency.
+        if (!may_ramp && m_conns.size() > 1) {
+            const int target = std::max(1, tuner.desired());
+            while (tuner.ceiling() > 0 && (int)m_conns.size() > target)
+                remove_connection(m_conns.back().get());
+        }
+
+        if (may_ramp) {
+            const double ramp_secs = std::chrono::duration<double>(now - last_ramp).count();
+            if (ramp_secs >= 2.0) {
+                last_ramp = now;
+                const int64_t bytes = m_downloaded.load(std::memory_order_relaxed);
+                const double window_rate = (double)(bytes - bytes_at_last_ramp) / ramp_secs;
+                bytes_at_last_ramp = bytes;
+
+                const int before = (int)m_conns.size();
+                const auto action = tuner.tick(window_rate, before);
+
+                // Move toward what the tuner wants rather than by one, because
+                // the probe doubles: an overshoot from 8 to 16 has to fall back
+                // to 8, and stepping down one connection every two seconds
+                // would spend half a minute doing it.
+                const int target = std::max(1, tuner.desired());
+                if (action == ConnectionTuner::Action::Add) {
+                    for (int i = before; i < target; ++i) {
+                        segment::Segment* seg = m_map->steal(m_spec.min_split);
+                        if (!seg) {
+                            // The file, not a policy, said stop -- but only if
+                            // nothing could be split at all. Getting fewer
+                            // connections than asked for is an ordinary result
+                            // near the end of a download.
+                            if (i == before) tuner.cannot_split();
+                            break;
+                        }
+                        add_connection(seg);
+                    }
+                } else if (action == ConnectionTuner::Action::Remove) {
+                    // Drop the newest first: they are the ones that did not pay
+                    // for themselves, and they have the least invested in them.
+                    while ((int)m_conns.size() > std::max(1, target))
+                        remove_connection(m_conns.back().get());
                 }
-                case ConnectionTuner::Action::Remove:
-                    // Drop the newest connection: it is the one that did not pay
-                    // for itself, and it has the least invested in it.
-                    if (m_conns.size() > 1) remove_connection(m_conns.back().get());
-                    break;
-                case ConnectionTuner::Action::Hold:
-                    break;
             }
         }
     }

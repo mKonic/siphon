@@ -266,6 +266,10 @@ private:
     size_t m_applied_conns = 0;
     std::string m_failure;   // set by a write callback, which cannot throw
     bool m_throttled = false;
+    // Consecutive connections that died having received nothing while the
+    // download as a whole was moving. Two is a server capping concurrency
+    // silently rather than a link that dropped; see the note at the check.
+    int m_starved = 0;
 
     // Read a whole small document -- a Metalink, never a download. Bounded,
     // because this is content from the network being held in memory, and a
