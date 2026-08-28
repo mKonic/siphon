@@ -1,6 +1,7 @@
 #include "daemon/manager.h"
 
 #include "core/log.h"
+#include "core/platform/platform.h"
 #include "core/proc/child.h"
 #include "core/task/media_download.h"
 #include "core/task/push_receive.h"
@@ -69,6 +70,14 @@ json TaskSnapshot::to_progress_json() const {
     // while a download is running -- so the one bit that distinguishes fighting
     // from stuck has to travel with it rather than with the full list.
     if (retries > 0) j["retries"] = retries;
+    // Eight, and these two for the same reason. The connection count is the one
+    // number that moves while a download runs -- it is what the ramp is doing --
+    // and it was reaching clients only on a full `list`, so the desktop app drew
+    // "Connections: --" through the whole of a download that was busy opening
+    // and closing them. Only when nonzero, so a finished or media task, which
+    // has neither, still costs nothing.
+    if (connections > 0) j["connections"] = connections;
+    if (segments > 0) j["segments"] = segments;
     return j;
 }
 
@@ -117,12 +126,7 @@ Manager::Manager() {
 }
 
 std::filesystem::path Manager::state_path() {
-    const char* state = std::getenv("XDG_STATE_HOME");
-    const char* home = std::getenv("HOME");
-    const auto dir = state && *state
-                         ? std::filesystem::path(state)
-                         : std::filesystem::path(home ? home : ".") / ".local/state";
-    return dir / "siphon" / "tasks.json";
+    return plat::state_dir() / "tasks.json";
 }
 
 std::string Manager::media_program() {
@@ -482,10 +486,7 @@ int Manager::add(const json& request, std::string& error) {
     spec.follow_metalink = request.value("metalink", false);
     spec.filename = request.value("filename", std::string());
     spec.save_dir = request.value("save_dir", std::string());
-    if (spec.save_dir.empty()) {
-        const char* home = std::getenv("HOME");
-        spec.save_dir = std::filesystem::path(home ? home : ".") / "Downloads";
-    }
+    if (spec.save_dir.empty()) spec.save_dir = plat::downloads_dir();
     // 0 means "measure it", which is the default the extension sends: the right
     // number is a property of the server and the link, not of a settings page.
     spec.connections = request.value("connections", 0);
@@ -844,6 +845,91 @@ bool Manager::remove(int id, std::string& error) {
     // Join outside the lock: the task's own thread takes m_mutex on its way
     // out, so joining while holding it would deadlock.
     if (doomed->thread.joinable()) doomed->thread.join();
+
+    // Every *other* client has to hear about this. The caller learns the task
+    // is gone from its own reply; a GUI sitting open beside the browser learns
+    // it only here.
+    notify({{"type", P::msg::kTaskGone}, {"ids", json::array({id})}});
+    return true;
+}
+
+std::vector<int> Manager::clear_finished() {
+    std::vector<std::shared_ptr<Task>> doomed;
+    std::vector<int> removed;
+    {
+        std::lock_guard lk(m_mutex);
+        for (auto it = m_tasks.begin(); it != m_tasks.end();) {
+            const TaskState state = it->second->state;
+            const bool finished = state == TaskState::Completed ||
+                                  state == TaskState::Failed ||
+                                  state == TaskState::Cancelled;
+            if (!finished) {
+                ++it;
+                continue;
+            }
+            removed.push_back(it->first);
+            doomed.push_back(it->second);
+            it = m_tasks.erase(it);
+        }
+        // Once, after the whole sweep. Persisting inside the loop would write
+        // the state file once per cleared task, and the state file is the thing
+        // a crash mid-clear would be read back from.
+        if (!removed.empty()) persist_locked();
+    }
+    // Outside the lock, for the same reason remove() joins outside it: a task
+    // thread takes m_mutex on its way out.
+    for (auto& task : doomed)
+        if (task->thread.joinable()) task->thread.join();
+    if (!removed.empty()) {
+        LOG_INFO("cleared {} finished task(s)", removed.size());
+        // One frame for the sweep rather than one per task: a client redraws a
+        // list, and a clear of forty downloads should cost it one redraw.
+        notify({{"type", P::msg::kTaskGone}, {"ids", removed}});
+    }
+    return removed;
+}
+
+bool Manager::reveal(int id, std::string& error) {
+    std::filesystem::path path;
+    bool finished = false;
+    {
+        std::lock_guard lk(m_mutex);
+        const auto it = m_tasks.find(id);
+        if (it == m_tasks.end()) {
+            error = std::format("no task {}", id);
+            return false;
+        }
+        // The daemon's record, not anything the caller sent. A client names a
+        // task; only this table says where that task's bytes went.
+        path = it->second->path;
+        finished = it->second->state == TaskState::Completed;
+    }
+    if (path.empty()) {
+        error = std::format("task {} has no file yet", id);
+        return false;
+    }
+
+    // A finished download has a definite file, so if it is not there the user
+    // moved or deleted it since -- and saying that is a better answer than
+    // opening the folder and leaving them to hunt for something that is gone.
+    //
+    // An unfinished one is genuinely different and must not get this message: a
+    // media task has no final file until yt-dlp merges one, so the containing
+    // folder is the honest thing to open and the platform half does that.
+    std::error_code ec;
+    if (finished && !std::filesystem::exists(path, ec)) {
+        error = std::format("{} is not there any more", path.string());
+        return false;
+    }
+
+    // Nothing is awaited: the call returns once the desktop has been asked, and
+    // a file manager can take seconds to appear. What it does report is the
+    // case the caller can do something about -- the file has been moved or
+    // deleted since, so there is nothing to show.
+    if (auto shown = plat::reveal_in_file_manager(path); !shown) {
+        error = shown.error();
+        return false;
+    }
     return true;
 }
 

@@ -10,8 +10,8 @@
 #include <format>
 #include <memory>
 #include <mutex>
+#include <vector>
 
-#include <unistd.h>
 
 using nlohmann::json;
 namespace P = siphon::proto;
@@ -77,6 +77,7 @@ json handle_task_verb(const json& req, const std::string& type) {
     else if (type == P::msg::kResume) ok = manager.resume(task, error);
     else if (type == P::msg::kCancel) ok = manager.cancel(task, error);
     else if (type == P::msg::kRemove) ok = manager.remove(task, error);
+    else if (type == P::msg::kReveal) ok = manager.reveal(task, error);
 
     if (!ok) return error_reply(id, error);
     json r = ok_reply(id);
@@ -265,8 +266,19 @@ json dispatch(const json& request) {
         return r;
     }
 
+    if (type == P::msg::kClear) {
+        const std::vector<int> removed = Manager::instance().clear_finished();
+        json r = ok_reply(id);
+        // The ids, not just a count. A client that has a row per task can drop
+        // exactly those rows; one that cannot be bothered reads the size. Either
+        // way it does not have to call `list` again to find out what happened.
+        r["removed"] = removed;
+        return r;
+    }
+
     if (type == P::msg::kPause || type == P::msg::kResume ||
-        type == P::msg::kCancel || type == P::msg::kRemove)
+        type == P::msg::kCancel || type == P::msg::kRemove ||
+        type == P::msg::kReveal)
         return handle_task_verb(request, type);
 
     // subscribe is answered by serve_client, which owns the socket the pushes
@@ -277,7 +289,7 @@ json dispatch(const json& request) {
     return error_reply(id, std::format("unknown message type: {}", type));
 }
 
-void serve_client(int fd) {
+void serve_client(plat::Handle fd) {
     // The broadcaster writes progress frames from its own thread while this one
     // is blocked reading. Two threads writing to one socket would interleave
     // halves of two frames and desynchronise the stream for good, so every
@@ -345,12 +357,12 @@ void serve_client(int fd) {
     }
 
     // Unsubscribe *before* closing: the broadcaster may be about to write to
-    // this fd, and a closed descriptor gets reused by the next accept().
+    // this handle, and a closed one gets reused by the next accept().
     if (subscription != 0) Manager::instance().unsubscribe(subscription);
     alive->store(false, std::memory_order_release);
     {
         std::lock_guard lk(*write_mutex);   // wait out any write in flight
-        ::close(fd);
+        plat::close_handle(fd);
     }
 }
 

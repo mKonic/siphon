@@ -5,6 +5,7 @@
 // kind of client gets is a capability that has to be reimplemented the first
 // time a second client wants it.
 
+#include "core/platform/platform.h"
 #include "proto/siphon_version.h"
 
 #include <nlohmann/json.hpp>
@@ -20,9 +21,10 @@ namespace siphon::daemon {
 // pushes will go to, so serve_client() handles it and dispatch() rejects it.
 nlohmann::json dispatch(const nlohmann::json& request);
 
-// Read frames from `fd` until the peer closes, answering each. Runs on its own
-// thread; returns when the client disconnects.
-void serve_client(int fd);
+// Read frames from `conn` until the peer closes, answering each. Runs on its
+// own thread; returns when the client disconnects, and closes `conn` on the way
+// out.
+void serve_client(plat::Handle conn);
 
 // Build the "your two halves disagree" message, or an empty string when they
 // agree. Names the artifact to update rather than quoting numbers: a user can

@@ -94,6 +94,34 @@ public:
     // live download would leave a thread writing to a file nobody is tracking.
     bool remove(int id, std::string& error);
 
+    // Forget every task that has finished -- completed, failed or cancelled --
+    // and return their ids. It skips the others rather than refusing when it
+    // meets one: this is the "clear the list" verb, and most of what it is for
+    // is clearing a list that still has something downloading in it.
+    //
+    // Queued and paused tasks are left alone as well, and that is the part
+    // worth being deliberate about. Neither is running, so remove() would take
+    // either, but a paused download owns a partial file and a segment map that
+    // are the only reason it can be resumed. Clearing the list is a tidying
+    // gesture, and a tidying gesture must not throw away work.
+    //
+    // One call rather than a client's loop over remove() so the decision about
+    // which tasks are finished is made under the lock, against the table as it
+    // is now -- a client's idea of that is however old its last list() was, and
+    // a download that finished in between would be missed by a loop working
+    // from the older answer.
+    std::vector<int> clear_finished();
+
+    // Show a task's file in the desktop's file manager. The path is this
+    // table's own record of where the bytes went; nothing about it comes from
+    // the caller, which is what makes this safe to expose to a browser.
+    //
+    // Refuses when the task has no file yet, and when a finished task's file
+    // has since been moved or deleted. Succeeding means the desktop was asked,
+    // not that a window is open -- a file manager can take seconds to start and
+    // nothing here waits for one.
+    bool reveal(int id, std::string& error);
+
     std::vector<TaskSnapshot> list() const;
     bool snapshot(int id, TaskSnapshot& out) const;
 
