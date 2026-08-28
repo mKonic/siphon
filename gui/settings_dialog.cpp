@@ -105,10 +105,17 @@ QWidget* SettingsDialog::buildWindowTab() {
     m_openWindow = new QCheckBox(tr("Open a progress window for each download"), page);
     m_closeToTray = new QCheckBox(tr("Closing the window keeps siphon in the tray"), page);
     m_startMinimised = new QCheckBox(tr("Start in the tray"), page);
+    m_startOnLogin = new QCheckBox(tr("Start siphon when I log in"), page);
+    m_startOnLogin->setToolTip(
+        tr("Downloads do not need this: siphond is started on demand, so a "
+           "download begun from the browser works with nothing open. This is "
+           "for the tray -- progress in the corner and a notification when "
+           "something finishes, without opening anything first."));
     form->addRow(m_notify);
     form->addRow(m_openWindow);
     form->addRow(m_closeToTray);
     form->addRow(m_startMinimised);
+    form->addRow(m_startOnLogin);
 
     connect(browseButton, &QPushButton::clicked, this, &SettingsDialog::browse);
     return page;
@@ -261,6 +268,7 @@ void SettingsDialog::load() {
     m_openWindow->setChecked(settings::openDownloadWindow());
     m_closeToTray->setChecked(settings::closeToTray());
     m_startMinimised->setChecked(settings::startMinimised());
+    m_startOnLogin->setChecked(settings::startOnLogin());
 
     // Asked of the daemon rather than remembered here: it is the daemon's
     // number, and a second copy would drift the moment the CLI changed it.
@@ -318,6 +326,15 @@ bool SettingsDialog::save() {
     settings::setOpenDownloadWindow(m_openWindow->isChecked());
     settings::setCloseToTray(m_closeToTray->isChecked());
     settings::setStartMinimised(m_startMinimised->isChecked());
+    if (!settings::setStartOnLogin(m_startOnLogin->isChecked())) {
+        // Show what is true, not what was asked for. A checkbox that stays
+        // ticked after a failed write is a setting that appears to have saved
+        // and then does nothing at the next login.
+        m_startOnLogin->setChecked(settings::startOnLogin());
+        QMessageBox::warning(this, tr("siphon"),
+                             tr("Could not change the login entry. Check that "
+                                "the autostart directory is writable."));
+    }
 
     qint64 bytes = 0;
     if (m_limitEnabled->isChecked()) {

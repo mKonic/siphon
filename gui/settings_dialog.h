@@ -50,6 +50,7 @@ private:
     QCheckBox* m_notify = nullptr;
     QCheckBox* m_closeToTray = nullptr;
     QCheckBox* m_startMinimised = nullptr;
+    QCheckBox* m_startOnLogin = nullptr;
     QCheckBox* m_openWindow = nullptr;
 
     QSpinBox* m_maxActive = nullptr;
