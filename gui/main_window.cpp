@@ -29,6 +29,8 @@
 #include <QTreeWidget>
 #include <QUrl>
 
+#include <algorithm>
+
 namespace siphon::gui {
 namespace {
 
@@ -329,11 +331,17 @@ void MainWindow::buildTable() {
     m_table->horizontalHeader()->setStretchLastSection(false);
     m_table->horizontalHeader()->setSectionResizeMode(TaskModel::Name,
                                                       QHeaderView::Stretch);
-    m_table->setColumnWidth(TaskModel::Size, 90);
-    m_table->setColumnWidth(TaskModel::Progress, 150);
-    m_table->setColumnWidth(TaskModel::Speed, 100);
-    m_table->setColumnWidth(TaskModel::Eta, 110);
-    m_table->setColumnWidth(TaskModel::Status, 120);
+    // Widths in pixels are a guess about a font we do not choose: at a larger
+    // system font "Transfer rate" clips to "Iransfer rate" in its own header.
+    // So take the wider of the intended width and what the header actually
+    // needs, which Qt measures against the real font.
+    const struct { int column, width; } columns[] = {
+        {TaskModel::Size, 90},  {TaskModel::Progress, 150}, {TaskModel::Speed, 100},
+        {TaskModel::Eta, 110},  {TaskModel::Status, 120},
+    };
+    for (const auto& [column, width] : columns)
+        m_table->setColumnWidth(column,
+                                std::max(width, m_table->horizontalHeader()->sectionSizeHint(column)));
 
     const QByteArray state = settings::tableState();
     if (!state.isEmpty()) m_table->horizontalHeader()->restoreState(state);
