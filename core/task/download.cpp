@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "core/metalink.h"
 #include "core/store/sidecar.h"
+#include "core/task/rate_meter.h"
 #include "core/task/tuner.h"
 
 #include <algorithm>
@@ -825,6 +826,8 @@ Outcome Download::run(std::string& error) {
     auto last_tick = std::chrono::steady_clock::now();
     auto last_save = last_tick;
     int64_t last_bytes = m_downloaded.load(std::memory_order_relaxed);
+    RateMeter meter;
+    meter.start(last_bytes, last_tick);
     Outcome outcome = Outcome::Failed;
 
     // Only worth keeping state for a download that could actually be resumed.
@@ -1026,13 +1029,9 @@ Outcome Download::run(std::string& error) {
             last_save = now;
         }
 
-        const double secs = std::chrono::duration<double>(now - last_tick).count();
-        if (secs >= 0.5) {
-            const int64_t bytes = m_downloaded.load(std::memory_order_relaxed);
-            m_rate.store((double)(bytes - last_bytes) / secs, std::memory_order_relaxed);
-            last_bytes = bytes;
-            last_tick = now;
-        }
+        // Smoothed rather than the raw half-second sample -- see rate_meter.h.
+        if (meter.sample(m_downloaded.load(std::memory_order_relaxed), now))
+            m_rate.store(meter.rate(), std::memory_order_relaxed);
 
         // Judge the ramp on a slower clock than the rate: a connection needs a
         // couple of seconds of real transfer before its contribution means
@@ -1088,6 +1087,9 @@ Outcome Download::run(std::string& error) {
             }
         }
     }
+
+    meter.stop();
+    m_rate.store(meter.rate(), std::memory_order_relaxed);
 
     // Tear down every remaining handle before the multi goes away.
     while (!m_conns.empty()) remove_connection(m_conns.back().get());

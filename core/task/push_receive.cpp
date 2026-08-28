@@ -1,6 +1,7 @@
 #include "core/task/push_receive.h"
 
 #include "core/log.h"
+#include "core/task/rate_meter.h"
 
 #include <algorithm>
 #include <chrono>
@@ -167,8 +168,8 @@ Outcome PushReceive::run(std::string& error) {
     }
 
     auto last_progress = std::chrono::steady_clock::now();
-    auto last_tick = last_progress;
-    int64_t last_bytes = 0;
+    RateMeter meter;
+    meter.start(0, last_progress);
     Outcome outcome = Outcome::Failed;
 
     for (;;) {
@@ -215,13 +216,9 @@ Outcome PushReceive::run(std::string& error) {
             break;
         }
 
-        const double secs = std::chrono::duration<double>(now - last_tick).count();
-        if (secs >= 0.5) {
-            const int64_t bytes = m_written.load(std::memory_order_relaxed);
-            m_rate.store(double(bytes - last_bytes) / secs, std::memory_order_relaxed);
-            last_bytes = bytes;
-            last_tick = now;
-        }
+        // Smoothed rather than the raw half-second sample -- see rate_meter.h.
+        if (meter.sample(m_written.load(std::memory_order_relaxed), now))
+            m_rate.store(meter.rate(), std::memory_order_relaxed);
     }
 
     m_accepting.store(false, std::memory_order_relaxed);
