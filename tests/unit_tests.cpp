@@ -7,6 +7,7 @@
 //   ./bin/Release/siphon-tests proto      run one
 
 #include "core/categories.h"
+#include "core/platform/platform.h"
 #include "core/client.h"
 #include "core/ipc.h"
 #include "core/log.h"
@@ -18,6 +19,7 @@
 #include "core/http/headers.h"
 #include "core/segment/segment_map.h"
 #include "core/store/sidecar.h"
+#include "core/task/rate_meter.h"
 #include "core/task/tuner.h"
 #include "core/task/download.h"
 #include "core/task/media_download.h"
@@ -185,8 +187,11 @@ static void area_socket() {
         auto conn = ipc::connect_to(path, false);
         CHECK(conn.ok());
         if (conn.ok()) {
-            CHECK(ipc::peer_uid(conn.fd) == (unsigned)::getuid());
-            ::close(conn.fd);
+            // Not "what uid is the peer" -- a uid means nothing on Windows and
+            // no caller wants the number for any other purpose. The question
+            // the daemon actually asks is this one.
+            CHECK(ipc::peer_is_self(conn.handle));
+            plat::close_handle(conn.handle);
         }
 
         // A second listener on a live socket must refuse rather than unlink the
@@ -195,9 +200,46 @@ static void area_socket() {
         auto second = ipc::listen_at(path);
         CHECK(!second.ok());
         CHECK(second.error.find("already listening") != std::string::npos);
-        if (second.ok()) ::close(second.fd);
+        if (second.ok()) plat::close_handle(second.handle);
 
-        ::close(listener.fd);
+        plat::close_handle(listener.handle);
+    }
+
+    // A daemon that owns its endpoint removes it on the way out -- but only if
+    // the thing at that path is still the one it bound.
+    //
+    // Found by running it, not by reading it: a siphond started by hand owned
+    // its socket, `systemctl --user enable --now siphond.socket` then bound a
+    // second socket at the same path, and stopping the first one deleted
+    // systemd's live socket. Every client afterwards got ENOENT from a daemon
+    // that was running perfectly well.
+    {
+        auto ours = ipc::listen_at(path);
+        CHECK(ours.ok());
+        if (ours.ok()) {
+            const uint64_t our_stamp = ipc::endpoint_stamp(path);
+            CHECK(our_stamp != 0);
+
+            // Somebody else replaces the socket at that path, exactly as
+            // systemd does when its unit is enabled under a running daemon.
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            auto theirs = ipc::listen_at(path);
+            CHECK(theirs.ok());
+            const uint64_t their_stamp = ipc::endpoint_stamp(path);
+            CHECK(their_stamp != our_stamp);
+
+            ipc::remove_endpoint_if_ours(path, our_stamp);
+            CHECK(std::filesystem::exists(path));   // not ours; must survive
+
+            // And the ordinary case still removes it -- the half that broke
+            // when this check was first written against the wrong identity.
+            ipc::remove_endpoint_if_ours(path, their_stamp);
+            CHECK(!std::filesystem::exists(path));
+
+            if (theirs.ok()) plat::close_handle(theirs.handle);
+            plat::close_handle(ours.handle);
+        }
     }
 
     // Nothing listening any more: the leftover file is stale and may be
@@ -205,7 +247,7 @@ static void area_socket() {
     // confused in either direction breaks the daemon.
     auto relisten = ipc::listen_at(path);
     CHECK(relisten.ok());
-    if (relisten.ok()) ::close(relisten.fd);
+    if (relisten.ok()) plat::close_handle(relisten.handle);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -3133,6 +3175,62 @@ static void area_tuner() {
         CHECK(connections >= 6);
     }
 
+    // --- the ramp doubles, so it converges before the download ends ---------
+    // Against a per-connection limit the useful count is often eight or
+    // sixteen. Climbing one at a time takes longer than the transfer it is
+    // tuning: this is the difference between 2.7 MiB/s and 26 MiB/s on a real
+    // 1 GB download, measured.
+    {
+        ConnectionTuner t(1);
+        int connections = 1;
+        int ticks = 0;
+        while (t.ramping() && ticks < 30 && connections < 16) {
+            ++ticks;
+            // Perfectly per-connection limited: throughput follows the count.
+            t.tick(1e6 * connections, connections);
+            connections = std::max(connections, t.desired());
+        }
+        CHECK(connections >= 16);
+        // Ten ticks is twenty seconds at the real cadence. One-at-a-time would
+        // need sixteen successful probes and four times as long.
+        CHECK(ticks <= 10);
+    }
+
+    // --- a plateau is provisional, not a life sentence ----------------------
+    // The first version set ramping=false permanently, so one noisy sample in
+    // the first ten seconds fixed the connection count for a ten-minute
+    // download. A plateau now settles and probes again later.
+    {
+        ConnectionTuner t(1);
+        int connections = 1;
+        // A link that gives nothing for more connections: it settles.
+        for (int i = 0; i < 12 && t.ramping(); ++i) {
+            t.tick(1e7, connections);
+            connections = std::max(1, t.desired());
+        }
+        CHECK(!t.ramping());
+        const int settled_at = t.desired();
+
+        // Keep ticking at the plateau. It must eventually try again rather than
+        // hold that number for the rest of the transfer.
+        bool probed_again = false;
+        for (int i = 0; i < 40; ++i) {
+            t.tick(1e7, settled_at);
+            if (t.ramping()) { probed_again = true; break; }
+        }
+        CHECK(probed_again);
+    }
+
+    // --- but a server that said 429 is never re-probed ----------------------
+    // The re-probe above must not undo a back-off: 429 is an instruction, and
+    // continuing to probe against one is how a download gets an IP banned.
+    {
+        ConnectionTuner t(1);
+        t.throttled(8);
+        for (int i = 0; i < 200; ++i) CHECK(t.tick(1e9, 7) == Action::Hold);
+        CHECK(!t.ramping());
+    }
+
     // --- a link that is already saturated: it stops --------------------------
     // Adding connections to a fast nearby origin buys nothing, and the tuner
     // must notice rather than opening connections forever.
@@ -3293,6 +3391,115 @@ int add_task(daemon::Manager& m, const std::string& url,
 
 }  // namespace
 
+static void area_rate() {
+    using namespace siphon::task;
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::time_point{};
+    const auto after = [&](double secs) {
+        return t0 + std::chrono::duration_cast<clock::duration>(
+                        std::chrono::duration<double>(secs));
+    };
+
+    // --- nothing is reported until a sample is worth taking -----------------
+    {
+        RateMeter m;
+        m.start(0, t0);
+        CHECK(!m.sample(1000, after(0.1)));     // too soon to mean anything
+        CHECK(m.rate() == 0.0);
+        CHECK(m.sample(1000, after(0.5)));      // exactly the minimum counts
+        CHECK(m.rate() == 2000.0);              // seeded, not climbing from zero
+    }
+
+    // --- a steady stream converges on its real rate, not on an average of
+    //     it and zero ---------------------------------------------------------
+    {
+        RateMeter m;
+        m.start(0, t0);
+        int64_t total = 0;
+        for (int i = 1; i <= 40; ++i) {         // 20 seconds of 1 MiB/s
+            total += 1048576 / 2;
+            m.sample(total, after(i * 0.5));
+        }
+        CHECK(m.rate() > 1048576 * 0.99);
+        CHECK(m.rate() < 1048576 * 1.01);
+    }
+
+    // --- the point of the thing: alternating samples do not alternate on
+    //     screen ---------------------------------------------------------------
+    // Two connections taking turns, so the raw sample swings between 0 and
+    // 2 MiB/s every half second. Averaged, that is 1 MiB/s, and what a person
+    // sees should stay near it rather than swinging with the samples.
+    {
+        RateMeter m;
+        m.start(0, t0);
+        int64_t total = 0;
+        double lowest = 1e18, highest = 0;
+        for (int i = 1; i <= 60; ++i) {
+            total += (i % 2) ? 1048576 : 0;     // all of it in every other tick
+            m.sample(total, after(i * 0.5));
+            if (i > 20) {                       // once it has settled
+                lowest = std::min(lowest, m.rate());
+                highest = std::max(highest, m.rate());
+            }
+        }
+        // The raw sample varies by a factor of infinity; the reported one by
+        // well under two, and around the right number.
+        CHECK(lowest > 1048576 * 0.6);
+        CHECK(highest < 1048576 * 1.4);
+    }
+
+    // --- but a real change still arrives quickly ----------------------------
+    // A download that stalls outright must not keep claiming a speed. One
+    // smoothing constant of silence has to take most of it away.
+    {
+        RateMeter m;
+        m.start(0, t0);
+        int64_t total = 0;
+        for (int i = 1; i <= 40; ++i) {
+            total += 1048576 / 2;
+            m.sample(total, after(i * 0.5));
+        }
+        const double before = m.rate();
+        for (int i = 41; i <= 46; ++i) m.sample(total, after(i * 0.5));  // 3s of nothing
+        CHECK(m.rate() < before * 0.4);         // ~1/e of it left, at most
+        for (int i = 47; i <= 70; ++i) m.sample(total, after(i * 0.5));
+        CHECK(m.rate() < before * 0.01);        // and it keeps falling to nothing
+    }
+
+    // --- a late tick counts for what it was, not for what it was scheduled to
+    //     be ------------------------------------------------------------------
+    // The daemon polls on a 100 ms timeout it does not always meet. A sample
+    // that took six seconds must weigh like six seconds, so a long stall is not
+    // under-counted into invisibility.
+    {
+        RateMeter slow(3.0), quick(3.0);
+        slow.start(0, t0);
+        quick.start(0, t0);
+        slow.sample(1048576, after(1.0));       // seed both at 1 MiB/s
+        quick.sample(1048576, after(1.0));
+
+        slow.sample(1048576, after(7.0));       // one six-second sample of nothing
+        for (int i = 1; i <= 12; ++i)           // the same six seconds, in halves
+            quick.sample(1048576, after(1.0 + i * 0.5));
+
+        CHECK(std::fabs(slow.rate() - quick.rate()) < 1.0);
+    }
+
+    // --- stop() means stopped ------------------------------------------------
+    {
+        RateMeter m;
+        m.start(0, t0);
+        m.sample(1048576, after(1.0));
+        CHECK(m.rate() > 0);
+        m.stop();
+        CHECK(m.rate() == 0.0);
+        // And it seeds again rather than climbing out of the zero it was left at.
+        m.start(0, after(10.0));
+        CHECK(m.sample(2097152, after(11.0)));
+        CHECK(m.rate() == 2097152.0);
+    }
+}
+
 static void area_manager() {
     using namespace siphon::test;
     auto& manager = daemon::Manager::instance();
@@ -3328,6 +3535,27 @@ static void area_manager() {
         CHECK(p.size() < j.size());
         CHECK(p.contains("downloaded"));
         CHECK(!p.contains("url"));
+        // A finished task has no connections and no segments, and pays nothing
+        // for the fields that would describe them.
+        CHECK(!p.contains("connections"));
+        CHECK(!p.contains("segments"));
+
+        // But a running one carries them, because the connection count is the
+        // number that moves while a download runs and the push is the only
+        // thing most clients read once it has started.
+        {
+            daemon::TaskSnapshot live = snap;
+            live.state = daemon::TaskState::Downloading;
+            live.connections = 6;
+            live.segments = 9;
+            const json q = live.to_progress_json();
+            CHECK(q["connections"] == 6);
+            CHECK(q["segments"] == 9);
+            // Still nothing like the full record.
+            CHECK(q.size() < j.size());
+            CHECK(!q.contains("url"));
+            CHECK(!q.contains("path"));
+        }
 
         std::string error;
         CHECK(manager.remove(id, error));
@@ -3517,6 +3745,221 @@ static void area_manager() {
 
         std::string error;
         CHECK(manager.remove(id, error));
+    }
+
+    // --- clear takes the finished and leaves everything else alone ----------
+    //
+    // The distinction is the entire verb. Clearing a list is a tidying gesture,
+    // and a tidying gesture that threw away a paused download's partial file --
+    // or quietly stopped one that was running -- would be the most destructive
+    // thing in this protocol wearing the friendliest name in it.
+    {
+        Behavior fast;
+        fast.body = body;
+        TestServer fast_server(fast);
+
+        Behavior slow;
+        slow.body = body;
+        slow.stall_ms_per_chunk = 100;
+        slow.chunk_bytes = 4 * 1024;
+        TestServer slow_server(slow);
+        TempDir dir;
+        std::string error;
+
+        const int done = add_task(manager, fast_server.url("/done.bin"), dir.path, 1);
+        CHECK(wait_for_state(manager, done, daemon::TaskState::Completed, 30000));
+
+        const int killed = add_task(manager, slow_server.url("/killed.bin"), dir.path, 1);
+        CHECK(wait_for_state(manager, killed, daemon::TaskState::Downloading));
+        CHECK(manager.cancel(killed, error));
+        CHECK(wait_for_state(manager, killed, daemon::TaskState::Cancelled));
+
+        // Paused *with bytes already written*, which is the case that matters:
+        // an empty pause has nothing to lose and would pass either way.
+        const int held = add_task(manager, slow_server.url("/held.bin"), dir.path, 1);
+        CHECK(wait_until([&] {
+            daemon::TaskSnapshot s;
+            return manager.snapshot(held, s) && s.downloaded > 0;
+        }));
+        CHECK(manager.pause(held, error));
+        CHECK(wait_for_state(manager, held, daemon::TaskState::Paused));
+
+        const int live = add_task(manager, slow_server.url("/live.bin"), dir.path, 1);
+        CHECK(wait_for_state(manager, live, daemon::TaskState::Downloading));
+
+        const std::vector<int> removed = manager.clear_finished();
+        const auto took = [&](int id) {
+            return std::find(removed.begin(), removed.end(), id) != removed.end();
+        };
+        // Containment, not equality: every area shares one Manager, and whatever
+        // an earlier one left finished is finished too.
+        CHECK(took(done));
+        CHECK(took(killed));
+        CHECK(!took(held));
+        CHECK(!took(live));
+
+        daemon::TaskSnapshot snap;
+        CHECK(!manager.snapshot(done, snap));
+        CHECK(!manager.snapshot(killed, snap));
+        CHECK(manager.snapshot(held, snap));
+        CHECK(snap.state == daemon::TaskState::Paused);
+        CHECK(snap.downloaded > 0);
+        CHECK(manager.snapshot(live, snap));
+        CHECK(snap.state == daemon::TaskState::Downloading);
+
+        // A sweep with nothing to sweep is empty, not an error: a client is
+        // allowed to call this whenever it likes.
+        CHECK(manager.clear_finished().empty());
+
+        // And through the request surface, which is how every client reaches it.
+        json req;
+        req["type"] = "clear";
+        req["id"] = 11;
+        const json reply = daemon::dispatch(req);
+        CHECK(reply["ok"] == true);
+        CHECK(reply["removed"].is_array());
+        CHECK(reply["removed"].empty());
+
+        CHECK(manager.cancel(live, error));
+        CHECK(wait_for_state(manager, live, daemon::TaskState::Cancelled));
+        manager.clear_finished();
+        CHECK(manager.remove(held, error));
+    }
+
+    // --- everyone else hears about a removal --------------------------------
+    //
+    // The reply lists what went, but only to the client that asked. A GUI open
+    // beside the browser kept drawing rows for downloads the extension had
+    // already cleared, because nothing told it. Both verbs push `task-gone`.
+    {
+        Behavior b;
+        b.body = body;
+        TestServer server(b);
+        TempDir dir;
+        std::string error;
+
+        std::mutex seen_mutex;
+        std::vector<json> seen;
+        const int token = manager.subscribe([&](const json& message) {
+            if (message.value("type", std::string()) != P::msg::kTaskGone) return;
+            std::lock_guard lk(seen_mutex);
+            seen.push_back(message);
+        });
+
+        const auto announced = [&](int id) {
+            std::lock_guard lk(seen_mutex);
+            for (const auto& m : seen)
+                for (const auto& v : m["ids"])
+                    if (v.get<int>() == id) return true;
+            return false;
+        };
+
+        // remove() -- one id.
+        const int one = add_task(manager, server.url("/gone-one.bin"), dir.path, 1);
+        CHECK(wait_for_state(manager, one, daemon::TaskState::Completed, 30000));
+        CHECK(manager.remove(one, error));
+        CHECK(announced(one));
+
+        // clear_finished() -- the whole sweep in a single frame, because a
+        // client redraws a list and forty removals should cost it one redraw.
+        const int a = add_task(manager, server.url("/gone-a.bin"), dir.path, 1);
+        const int c = add_task(manager, server.url("/gone-c.bin"), dir.path, 1);
+        CHECK(wait_for_state(manager, a, daemon::TaskState::Completed, 30000));
+        CHECK(wait_for_state(manager, c, daemon::TaskState::Completed, 30000));
+        {
+            std::lock_guard lk(seen_mutex);
+            seen.clear();
+        }
+        const std::vector<int> swept = manager.clear_finished();
+        CHECK(swept.size() >= 2);
+        CHECK(announced(a));
+        CHECK(announced(c));
+        {
+            std::lock_guard lk(seen_mutex);
+            CHECK(seen.size() == 1);
+            CHECK(seen.front()["ids"].size() == swept.size());
+        }
+
+        // A sweep that removed nothing says nothing: a client that redraws on
+        // every frame should not redraw because somebody pressed a button that
+        // did not do anything.
+        {
+            std::lock_guard lk(seen_mutex);
+            seen.clear();
+        }
+        CHECK(manager.clear_finished().empty());
+        {
+            std::lock_guard lk(seen_mutex);
+            CHECK(seen.empty());
+        }
+
+        // And a refused remove is not a removal either.
+        CHECK(!manager.remove(999999, error));
+        {
+            std::lock_guard lk(seen_mutex);
+            CHECK(seen.empty());
+        }
+
+        manager.unsubscribe(token);
+    }
+
+    // --- reveal refuses rather than guessing --------------------------------
+    //
+    // Nothing here opens a file manager. A unit suite that put a window on the
+    // screen would be a worse offence than most of the bugs it is looking for,
+    // so what is tested is every path that returns *before* the fork -- which is
+    // also every path a client can provoke deliberately.
+    {
+        std::string error;
+        CHECK(!manager.reveal(999999, error));
+        CHECK(error.contains("no task"));
+
+        // A task that never got as far as opening a file has nowhere to point.
+        // Port 1 refuses immediately, so prepare() fails and `path` is still
+        // empty -- the state a client sees if it clicks a row the moment it
+        // appears.
+        TempDir dir;
+        const int stillborn = add_task(manager, "http://127.0.0.1:1/never.bin",
+                                       dir.path, 1);
+        CHECK(wait_for_state(manager, stillborn, daemon::TaskState::Failed));
+        error.clear();
+        CHECK(!manager.reveal(stillborn, error));
+        CHECK(error.contains("no file yet"));
+
+        json req;
+        req["type"] = "reveal";
+        req["id"] = 12;
+        req["task"] = stillborn;
+        const json reply = daemon::dispatch(req);
+        CHECK(reply["ok"] == false);
+        CHECK(reply["error"].get<std::string>().contains("no file yet"));
+
+        CHECK(manager.remove(stillborn, error));
+
+        // A finished download whose file has since been moved or deleted. This
+        // is the one that would otherwise open a folder and leave someone
+        // hunting for a file that is not in it.
+        Behavior b;
+        b.body = pattern_body(4096);
+        TestServer s(b);
+        const int done = add_task(manager, s.url("/gone.bin"), dir.path, 1);
+        CHECK(wait_for_state(manager, done, daemon::TaskState::Completed));
+        daemon::TaskSnapshot snap;
+        CHECK(manager.snapshot(done, snap));
+        std::error_code ec;
+        std::filesystem::remove(snap.path, ec);
+        error.clear();
+        CHECK(!manager.reveal(done, error));
+        CHECK(error.contains("not there any more"));
+        CHECK(manager.remove(done, error));
+
+        // The platform half's own refusals, which are what stop a stale row
+        // opening a folder that has nothing to do with the download.
+        CHECK(!plat::reveal_in_file_manager(""));
+        const auto gone = plat::reveal_in_file_manager(
+            dir.path / "no-such-dir" / "no-such-file.bin");
+        CHECK(!gone);
+        CHECK(gone.error().contains("not there any more"));
     }
 }
 
@@ -4587,6 +5030,7 @@ static const Area kAreas[] = {
     {"push",     area_push},
     {"mirrors",  area_mirrors},
     {"tuner",    area_tuner},
+    {"rate",     area_rate},
     {"manager",  area_manager},
     {"cookies",  area_cookies},
     {"persist",  area_persistence},

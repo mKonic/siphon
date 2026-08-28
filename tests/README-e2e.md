@@ -13,7 +13,7 @@ stand-in reproduces.
 
 ```sh
 premake5 gmake && make -C build -j$(nproc) config=release
-./scripts/install.sh
+./install.sh
 ```
 
 Then load the extension: `chrome://extensions` → Developer mode → **Load
@@ -82,7 +82,7 @@ live session, so synthetic clicks cannot land in whatever window happens to be
 focused and a stuck modifier cannot escape into the desktop:
 
 ```sh
-vc box start siphongui --size 1280x760
+vc box start siphongui --size 1280x760 --hide 4
 ln -sf "$XDG_RUNTIME_DIR/vc-siphongui" "$WORK/run/vc-siphongui"
 env XDG_RUNTIME_DIR="$WORK/run" WAYLAND_DISPLAY=vc-siphongui \
     QT_QPA_PLATFORM=wayland ./bin/Release/siphon-gui &
@@ -94,12 +94,22 @@ The Wayland socket has to be symlinked because siphond's socket path is derived
 from `XDG_RUNTIME_DIR` too, and the app needs a private one for the daemon while
 still finding the compositor.
 
-Two traps, both of which cost time here:
+Four traps, all of which cost time here:
 
+- **`--hide 4`, always.** Without it the box is a 1400x900 window that appears on
+  whatever workspace the user is looking at, and an app launched with an
+  isolated `HOME` has no Qt theme config, so it comes up in default light. On a
+  dark desktop that is a flashbang to the face. Hide it on a workspace nobody is
+  on and screenshot it there.
 - **`siphon-gui` is single-instance.** A second launch hands off to the running
   one and exits, so "kill and relaunch" silently keeps testing the old binary
   unless the first process actually died. Check with
   `pgrep -af '[b]in/Release/siphon-gui'`.
+- **Isolating `XDG_RUNTIME_DIR` does not isolate the single-instance socket.**
+  Qt puts `QLocalServer` sockets in `/tmp`, not the runtime directory, so a
+  boxed launch still finds the session's running window and exits with status 0
+  and an empty log — which looks exactly like a crash at startup. `pkill -x
+  siphon-gui` first. The socket is `/tmp/siphon-gui-<uid>`.
 - **`pkill -f` matches the invoking shell.** The bracket trick is not enough on
   its own when the same command also *launches* the binary, because the shell's
   argv then contains the unbracketed path as well. Kill in a separate command.
