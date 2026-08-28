@@ -100,6 +100,17 @@ MainWindow::MainWindow(DaemonLink* link, TaskModel* model, Notifier* notifier,
     });
     connect(m_link, &DaemonLink::taskStateChanged, this,
             &MainWindow::onTaskStateChanged);
+    // Somebody else removed them -- `siphon clear` from a shell, or Clear all
+    // in the extension popup. Without this the rows stayed until the next full
+    // refresh, which for a window that is only being watched never comes.
+    connect(m_link, &DaemonLink::tasksRemoved, this, [this](const QVector<int>& ids) {
+        for (int id : m_model->removeTasks(ids)) {
+            // Its progress window is about a task that no longer exists.
+            if (DownloadWindow* window = m_windows.take(id)) window->close();
+        }
+        updateActionStates();
+        updateStatusBar();
+    });
     // The rules can change from under this window -- `siphon config` from a
     // shell reaches the same daemon -- so the headings and the grouping follow
     // the daemon rather than only whatever this window last set.

@@ -97,10 +97,16 @@ void DaemonLink::open() {
         } else if (type == QLatin1String(P::msg::kTaskState)) {
             emit taskStateChanged(o.value("id").toInt(), o.value("state").toString(),
                                   o.value("error").toString());
+        } else if (type == QLatin1String(P::msg::kTaskGone)) {
+            QVector<int> ids;
+            const QJsonArray array = o.value("ids").toArray();
+            ids.reserve(array.size());
+            for (const auto& v : array) ids.push_back(v.toInt());
+            if (!ids.isEmpty()) emit tasksRemoved(ids);
         }
     });
 
-    m_notifier = new QSocketNotifier(m_client->fd(), QSocketNotifier::Read, this);
+    m_notifier = new QSocketNotifier(m_client->handle(), QSocketNotifier::Read, this);
     connect(m_notifier, &QSocketNotifier::activated, this, &DaemonLink::onReadable);
 
     QString error_text;

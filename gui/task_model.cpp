@@ -3,6 +3,7 @@
 #include <QFileIconProvider>
 #include <QFileInfo>
 #include <QJsonObject>
+#include <QSet>
 
 namespace siphon::gui {
 
@@ -140,6 +141,25 @@ void TaskModel::applyProgress(const QVector<QJsonObject>& updates) {
         emitRowChanged(row);
     }
     if (!updates.isEmpty()) emit aggregateChanged();
+}
+
+QVector<int> TaskModel::removeTasks(const QVector<int>& ids) {
+    QVector<int> gone;
+    for (int id : ids)
+        if (m_rowById.contains(id)) gone.push_back(id);
+    if (gone.isEmpty()) return gone;
+
+    // A reset rather than per-row removals: a clear takes out an arbitrary
+    // scatter of rows at once, and every removal would otherwise renumber the
+    // ones after it while the view is still holding the old indices.
+    beginResetModel();
+    const QSet<int> doomed(gone.begin(), gone.end());
+    m_tasks.removeIf([&](const TaskInfo& t) { return doomed.contains(t.id); });
+    m_rowById.clear();
+    for (int i = 0; i < m_tasks.size(); ++i) m_rowById.insert(m_tasks[i].id, i);
+    endResetModel();
+    emit aggregateChanged();
+    return gone;
 }
 
 void TaskModel::applyState(int id, const QString& state, const QString& error) {

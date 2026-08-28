@@ -83,6 +83,8 @@ signals:
     void tasksReloaded(const QVector<TaskInfo>& tasks);
     void taskProgress(const QVector<QJsonObject>& updates);
     void taskStateChanged(int id, const QString& state, const QString& error);
+    // Removed by somebody else -- another client's `remove`, or a `clear`.
+    void tasksRemoved(const QVector<int>& ids);
     void categoryRulesChanged();
 
 private:

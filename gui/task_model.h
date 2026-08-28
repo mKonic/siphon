@@ -55,6 +55,9 @@ public slots:
     void reload(const QVector<TaskInfo>& tasks);
     void applyProgress(const QVector<QJsonObject>& updates);
     void applyState(int id, const QString& state, const QString& error);
+    // Drop rows for tasks the daemon no longer has. Returns the ids that
+    // were actually here, so a caller can close what it opened for them.
+    QVector<int> removeTasks(const QVector<int>& ids);
 
 signals:
     // Emitted the moment a task reaches "completed", once per task -- what the
