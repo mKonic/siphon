@@ -1,7 +1,7 @@
 # The download engine. Normally started by siphond.socket on the first client
 # connection rather than at login, so nothing runs while nothing is downloading.
 #
-# Installed by scripts/install.sh into ~/.config/systemd/user/.
+# Installed by ./install.sh, which rewrites ExecStart to the real prefix.
 
 [Unit]
 Description=siphon download engine

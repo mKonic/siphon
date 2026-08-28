@@ -4,7 +4,7 @@
 # rather than refused -- which is why no client ever has to tell the user to
 # launch anything first.
 #
-# Installed by scripts/install.sh into ~/.config/systemd/user/.
+# Installed by ./install.sh into the systemd user unit directory.
 
 [Unit]
 Description=siphon download engine socket
