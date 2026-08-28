@@ -1,13 +1,18 @@
 # siphon
 
-A download manager for Linux: a daemon that does the fetching, a Chrome
-extension that hands it what the browser was about to download, a desktop app,
-and a command line.
+A download manager: a daemon that does the fetching, a Chrome extension that
+hands it what the browser was about to download, a desktop app, and a command
+line.
 
 ![The desktop app](docs/gui.png)
 
 C++23, premake5, libcurl. Qt6 for the desktop app, which is optional. Nothing
 else is vendored.
+
+Linux is what builds and runs today. Everything the operating system has an
+opinion about is already split into a `_posix.cpp`/`_win32.cpp` pair behind a
+shared header, and premake picks the half — so the Windows halves are in the
+tree, but they are scaffolding rather than a build you can run yet.
 
 ## What it does
 
@@ -82,9 +87,10 @@ count as they change, and a graph of the rate.
 | `packaging/` | systemd units, the desktop entry, the PKGBUILD |
 | `scripts/` | Version stamping, moc, extension packing |
 
-Anything platform-specific is a `_posix.cpp`/`_win32.cpp` pair behind a shared
-header, and premake picks the half by filename. Nothing above that seam contains
-an `#ifdef _WIN32`.
+Nothing above the platform seam contains an `#ifdef _WIN32`: a file the
+operating system has an opinion about is split in two and named for the half,
+and the one exception is `proto/siphon_proto.h`, which has to stay header-only
+so `siphon-host` can link almost nothing.
 
 ## Building
 
