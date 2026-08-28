@@ -1,16 +1,11 @@
 #include "core/http/cookie_jar.h"
 
 #include "core/log.h"
+#include "core/platform/platform.h"
 
-#include <cerrno>
 #include <chrono>
-#include <cstdlib>
-#include <cstring>
 #include <format>
 #include <utility>
-
-#include <fcntl.h>
-#include <unistd.h>
 
 namespace siphon::http {
 namespace {
@@ -71,46 +66,24 @@ std::expected<void, std::string> CookieJar::write(const std::vector<Cookie>& coo
     discard();
     if (cookies.empty()) return {};
 
-    // $XDG_RUNTIME_DIR is a tmpfs only this user can enter and is wiped at
-    // logout -- the right place for a file full of session cookies. /tmp is the
-    // fallback and is world-readable, so the 0600 below is what has to hold
-    // there.
-    const char* runtime = std::getenv("XDG_RUNTIME_DIR");
-    const auto dir = std::filesystem::path(runtime && *runtime ? runtime : "/tmp") /
-                     std::format("siphon-{}", ::getuid());
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) return std::unexpected(std::format("cannot create {}: {}", dir.string(),
-                                               ec.message()));
-    std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
-                                 std::filesystem::perm_options::replace, ec);
+    // A directory only this user can enter, holding files only this user can
+    // read. Both halves are needed: on Linux the fallback when there is no
+    // $XDG_RUNTIME_DIR is /tmp, which is world-readable, so the file mode is
+    // what has to hold there; on Windows neither is inherited and both are set
+    // explicitly. See core/platform/platform.h.
+    const auto dir = plat::runtime_dir();
+    if (auto made = plat::create_private_dir(dir); !made)
+        return std::unexpected(made.error());
 
-    auto path = dir / std::format("cookies-{}-{}.txt", ::getpid(),
+    // The name only has to be unique within this user's directory. It is not a
+    // secret and is not treated as one -- what protects the contents is the
+    // directory and the mode, not an unguessable name.
+    auto path = dir / std::format("cookies-{}-{}.txt", plat::process_id(),
                                   std::chrono::steady_clock::now().time_since_epoch().count());
 
-    // O_EXCL so this cannot be talked into writing through a symlink somebody
-    // else planted, and 0600 set at creation rather than after -- a chmod after
-    // the fact leaves a window where the file is readable.
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0)
+    if (auto wrote = plat::create_private_file(path, to_netscape(cookies)); !wrote)
         return std::unexpected(std::format("cannot create the cookie jar: {}",
-                                           std::strerror(errno)));
-
-    const std::string body = to_netscape(cookies);
-    size_t written = 0;
-    while (written < body.size()) {
-        const ssize_t n = ::write(fd, body.data() + written, body.size() - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            const std::string err = std::format("cannot write the cookie jar: {}",
-                                                std::strerror(errno));
-            ::close(fd);
-            std::filesystem::remove(path, ec);
-            return std::unexpected(err);
-        }
-        written += (size_t)n;
-    }
-    ::close(fd);
+                                           wrote.error()));
 
     m_path = std::move(path);
     // Count only. The whole point of this type is that the values never reach a

@@ -1,3 +1,5 @@
+// The Linux half of core/proc/child.h: fork/exec, pipes, a process group.
+
 #include "core/proc/child.h"
 
 #include "core/log.h"
@@ -13,6 +15,13 @@
 #include <unistd.h>
 
 namespace siphon::proc {
+
+// A pid, and the process group is the same number -- spawn() puts the child in
+// a group of its own so a stop reaches yt-dlp's ffmpeg too.
+struct Child::Native {
+    pid_t pid = -1;
+};
+
 namespace {
 
 // Everything between fork() and execvp() runs in a process that shares this
@@ -126,24 +135,25 @@ std::expected<std::unique_ptr<Child>, std::string> Child::spawn(const Command& c
     ::setpgid(pid, pid);
 
     std::unique_ptr<Child> child(new Child);
-    child->m_pid = pid;
+    child->m_native = std::make_unique<Native>();
+    child->m_native->pid = pid;
     child->m_out = out_pipe[0];
     child->m_err = err_pipe[0];
     return child;
 }
 
 Child::~Child() {
-    if (m_out >= 0) ::close(m_out);
-    if (m_err >= 0) ::close(m_err);
-    if (m_pid > 0 && !m_reaped) {
+    plat::close_handle(m_out);
+    plat::close_handle(m_err);
+    if (m_native && m_native->pid > 0 && !m_reaped) {
         // Nobody is left to read its output or hear how it ended. Leaving it
         // would leak a process holding the output file open.
-        signal_group(SIGKILL);
+        kill_now();
         wait();
     }
 }
 
-bool Child::drain(int& fd, std::string& buffer, Stream stream,
+bool Child::drain(plat::Handle& fd, std::string& buffer, Stream stream,
                   const std::function<void(Stream, std::string_view)>& on_line) {
     if (fd < 0) return false;
 
@@ -209,19 +219,32 @@ bool Child::poll_lines(std::chrono::milliseconds timeout,
     return m_out >= 0 || m_err >= 0;
 }
 
-void Child::signal_group(int sig) {
-    if (m_pid <= 0 || m_reaped) return;
+namespace {
+
+void signal_group(pid_t pid, int sig) {
     // Negative pid is the group. If the group somehow does not exist, fall back
     // to the process itself rather than doing nothing.
-    if (::kill(-m_pid, sig) != 0 && errno == ESRCH) ::kill(m_pid, sig);
+    if (::kill(-pid, sig) != 0 && errno == ESRCH) ::kill(pid, sig);
+}
+
+}  // namespace
+
+void Child::request_stop() {
+    if (!m_native || m_native->pid <= 0 || m_reaped) return;
+    signal_group(m_native->pid, SIGTERM);
+}
+
+void Child::kill_now() {
+    if (!m_native || m_native->pid <= 0 || m_reaped) return;
+    signal_group(m_native->pid, SIGKILL);
 }
 
 int Child::wait() {
     if (m_reaped) return m_status;
-    if (m_pid <= 0) return -1;
+    if (!m_native || m_native->pid <= 0) return -1;
 
     int raw = 0;
-    while (::waitpid(m_pid, &raw, 0) < 0) {
+    while (::waitpid(m_native->pid, &raw, 0) < 0) {
         if (errno == EINTR) continue;
         m_reaped = true;
         m_status = -1;

@@ -6,7 +6,6 @@
 #include <charconv>
 #include <format>
 
-#include <signal.h>
 
 namespace siphon::task {
 namespace {
@@ -99,7 +98,7 @@ proc::Command media_command(const DownloadSpec& spec) {
         // A playlist URL would otherwise become N downloads under one row that
         // nobody can pause individually.
         "--no-playlist",
-        // Resume is the whole reason pause can work: SIGTERM leaves a .part and
+        // Resume is the whole reason pause can work: a polite stop leaves a .part and
         // the next run picks it up.
         "--continue",
         // --print implies --simulate, which would make this a very fast download
@@ -264,10 +263,11 @@ Outcome MediaDownload::run(std::string& error) {
             if (cancel || pause) {
                 asked_to_stop = true;
                 cancelling = cancel;
-                // TERM, not KILL: yt-dlp closes the .part file cleanly on TERM
-                // and a KILL can leave the fragment state describing bytes that
-                // were never written -- which resumes into a corrupt file.
-                m_child->signal_group(SIGTERM);
+                // The polite stop, not a kill: yt-dlp closes the .part file
+                // cleanly when asked, and killing it can leave the fragment
+                // state describing bytes that were never written -- which
+                // resumes into a corrupt file.
+                m_child->request_stop();
             }
         }
         if (!alive) break;

@@ -6,16 +6,13 @@
 #include "proto/siphon_version.h"
 
 #include <format>
-#include <unistd.h>
 
 using nlohmann::json;
 namespace P = siphon::proto;
 
 namespace siphon {
 
-Client::~Client() {
-    if (m_fd >= 0) ::close(m_fd);
-}
+Client::~Client() { plat::close_handle(m_handle); }
 
 bool Client::connect(const std::string& client_kind, std::string& error) {
     auto sock = ipc::connect_to(P::socket_path());
@@ -23,7 +20,7 @@ bool Client::connect(const std::string& client_kind, std::string& error) {
         error = sock.error;
         return false;
     }
-    m_fd = sock.fd;
+    m_handle = sock.handle;
 
     // Every client announces its own build and protocol on the first message.
     // The daemon can then say which of the two halves is behind, by name,
@@ -37,8 +34,8 @@ bool Client::connect(const std::string& client_kind, std::string& error) {
 
     auto reply = request(std::move(ping), error);
     if (!reply) {
-        ::close(m_fd);
-        m_fd = -1;
+        plat::close_handle(m_handle);
+        m_handle = plat::kInvalidHandle;
         return false;
     }
 
@@ -48,7 +45,7 @@ bool Client::connect(const std::string& client_kind, std::string& error) {
 }
 
 std::optional<json> Client::request(json req, std::string& error) {
-    if (m_fd < 0) {
+    if (!connected()) {
         error = "not connected";
         return std::nullopt;
     }
@@ -57,14 +54,14 @@ std::optional<json> Client::request(json req, std::string& error) {
     req["id"] = id;
 
     const std::string body = req.dump();
-    if (P::write_frame(m_fd, body) != P::FrameResult::Ok) {
+    if (P::write_frame(m_handle, body) != P::FrameResult::Ok) {
         error = "siphond closed the connection while sending the request";
         return std::nullopt;
     }
 
     std::string frame;
     for (;;) {
-        const auto rr = P::read_frame(m_fd, frame);
+        const auto rr = P::read_frame(m_handle, frame);
         if (rr == P::FrameResult::Closed) {
             error = "siphond closed the connection";
             return std::nullopt;
@@ -100,12 +97,12 @@ std::optional<json> Client::request(json req, std::string& error) {
 }
 
 bool Client::pump(std::string& error) {
-    if (m_fd < 0) {
+    if (!connected()) {
         error = "not connected";
         return false;
     }
     std::string frame;
-    const auto rr = P::read_frame(m_fd, frame);
+    const auto rr = P::read_frame(m_handle, frame);
     if (rr == P::FrameResult::Closed) {
         error = "siphond closed the connection";
         return false;

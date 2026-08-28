@@ -1,3 +1,5 @@
+// The Linux half of core/store/output_file.h: pwrite into a fallocate'd file.
+
 #include "core/store/output_file.h"
 
 #include "core/log.h"
@@ -15,7 +17,7 @@ namespace siphon::store {
 OutputFile::~OutputFile() { close(); }
 
 OutputFile::OutputFile(OutputFile&& other) noexcept
-    : m_fd(std::exchange(other.m_fd, -1)),
+    : m_handle(std::exchange(other.m_handle, plat::kInvalidHandle)),
       m_size(std::exchange(other.m_size, -1)),
       m_preallocated(std::exchange(other.m_preallocated, false)),
       m_path(std::move(other.m_path)) {}
@@ -23,7 +25,7 @@ OutputFile::OutputFile(OutputFile&& other) noexcept
 OutputFile& OutputFile::operator=(OutputFile&& other) noexcept {
     if (this != &other) {
         close();
-        m_fd = std::exchange(other.m_fd, -1);
+        m_handle = std::exchange(other.m_handle, plat::kInvalidHandle);
         m_size = std::exchange(other.m_size, -1);
         m_preallocated = std::exchange(other.m_preallocated, false);
         m_path = std::move(other.m_path);
@@ -44,8 +46,8 @@ std::expected<void, std::string> OutputFile::open(const std::filesystem::path& p
     }
 
     const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (reopen ? 0 : O_TRUNC);
-    m_fd = ::open(path.c_str(), flags, 0644);
-    if (m_fd < 0)
+    m_handle = ::open(path.c_str(), flags, 0644);
+    if (m_handle < 0)
         return std::unexpected(
             std::format("cannot open {}: {}", path.string(), std::strerror(errno)));
 
@@ -56,7 +58,7 @@ std::expected<void, std::string> OutputFile::open(const std::filesystem::path& p
     if (size > 0) {
         // fallocate actually reserves blocks, so ENOSPC arrives now rather than
         // at 99%. It is the whole reason to prefer it over ftruncate.
-        if (::fallocate(m_fd, 0, 0, (off_t)size) == 0) {
+        if (::fallocate(m_handle, 0, 0, (off_t)size) == 0) {
             m_preallocated = true;
         } else if (errno == ENOSPC) {
             const std::string err = std::format(
@@ -70,7 +72,7 @@ std::expected<void, std::string> OutputFile::open(const std::filesystem::path& p
             // writes; it only gives up the early ENOSPC, so say so once rather
             // than failing a download that would have worked.
             const int fallocate_errno = errno;
-            if (::ftruncate(m_fd, (off_t)size) < 0) {
+            if (::ftruncate(m_handle, (off_t)size) < 0) {
                 const std::string err = std::format(
                     "cannot size {} to {} bytes: {}", path.string(), size,
                     std::strerror(errno));
@@ -87,14 +89,14 @@ std::expected<void, std::string> OutputFile::open(const std::filesystem::path& p
 
 std::expected<void, std::string> OutputFile::write_at(int64_t offset, const void* data,
                                                       size_t len) {
-    if (m_fd < 0) return std::unexpected("output file is not open");
+    if (!is_open()) return std::unexpected("output file is not open");
 
     const auto* p = static_cast<const uint8_t*>(data);
     while (len > 0) {
         // A short pwrite is normal for large buffers and is not an error; only
         // a negative return is. Treating a short write as failure here would
         // fail downloads at random sizes.
-        const ssize_t n = ::pwrite(m_fd, p, len, (off_t)offset);
+        const ssize_t n = ::pwrite(m_handle, p, len, (off_t)offset);
         if (n < 0) {
             if (errno == EINTR) continue;
             return std::unexpected(std::format("write to {} at offset {}: {}",
@@ -110,9 +112,9 @@ std::expected<void, std::string> OutputFile::write_at(int64_t offset, const void
 }
 
 std::expected<void, std::string> OutputFile::truncate(int64_t size) {
-    if (m_fd < 0) return std::unexpected("truncate on a file that is not open");
+    if (!is_open()) return std::unexpected("truncate on a file that is not open");
     if (size < 0) return std::unexpected("cannot truncate to a negative size");
-    if (::ftruncate(m_fd, (off_t)size) != 0)
+    if (::ftruncate(m_handle, (off_t)size) != 0)
         return std::unexpected(std::format("cannot truncate {} to {}: {}",
                                            m_path.string(), size,
                                            std::strerror(errno)));
@@ -121,14 +123,12 @@ std::expected<void, std::string> OutputFile::truncate(int64_t size) {
 }
 
 void OutputFile::sync() {
-    if (m_fd >= 0) ::fdatasync(m_fd);
+    if (is_open()) ::fdatasync(m_handle);
 }
 
 void OutputFile::close() {
-    if (m_fd >= 0) {
-        ::close(m_fd);
-        m_fd = -1;
-    }
+    plat::close_handle(m_handle);
+    m_handle = plat::kInvalidHandle;
 }
 
 }  // namespace siphon::store

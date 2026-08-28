@@ -11,6 +11,8 @@
 // Preallocating also moves "the disk is full" from 99% to the first second,
 // which is the difference between a wasted hour and an immediate error.
 
+#include "core/platform/platform.h"
+
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -37,8 +39,11 @@ public:
                                           int64_t size, bool reopen = false);
 
     // Positional write. Thread-safe with respect to other write_at calls on the
-    // same object: pwrite does not touch the shared file offset, which is the
-    // whole reason segments can share one descriptor without a lock.
+    // same object, and that property is what lets every segment share one
+    // handle with no lock -- so both implementations have to preserve it.
+    // pwrite() does not touch the shared file offset; on Windows the offset
+    // rides in the OVERLAPPED rather than in the handle, which gets there a
+    // different way but ends up in the same place.
     std::expected<void, std::string> write_at(int64_t offset, const void* data,
                                               size_t len);
 
@@ -55,7 +60,7 @@ public:
     void sync();
     void close();
 
-    bool is_open() const { return m_fd >= 0; }
+    bool is_open() const { return m_handle != plat::kInvalidHandle; }
     const std::filesystem::path& path() const { return m_path; }
     int64_t size() const { return m_size; }
     // True when the space was actually reserved rather than merely promised by
@@ -63,7 +68,7 @@ public:
     bool preallocated() const { return m_preallocated; }
 
 private:
-    int m_fd = -1;
+    plat::Handle m_handle = plat::kInvalidHandle;
     int64_t m_size = -1;
     bool m_preallocated = false;
     std::filesystem::path m_path;

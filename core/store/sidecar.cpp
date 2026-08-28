@@ -1,16 +1,12 @@
 #include "core/store/sidecar.h"
 
 #include "core/log.h"
+#include "core/platform/platform.h"
 
 #include <nlohmann/json.hpp>
 
-#include <cerrno>
-#include <cstring>
 #include <format>
 #include <fstream>
-
-#include <fcntl.h>
-#include <unistd.h>
 
 using nlohmann::json;
 
@@ -40,38 +36,15 @@ std::expected<void, std::string> Sidecar::save(const std::filesystem::path& outp
 
     const std::string body = j.dump();
 
-    // Write, fsync, then rename. Without the fsync the rename can land before
-    // the contents do, and a power cut leaves an empty sidecar next to a file
-    // that is mostly downloaded -- the exact case this is here to survive.
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0)
-        return std::unexpected(std::format("cannot write {}: {}", tmp.string(),
-                                           std::strerror(errno)));
-    size_t written = 0;
-    while (written < body.size()) {
-        const ssize_t n = ::write(fd, body.data() + written, body.size() - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            const std::string err = std::format("cannot write {}: {}", tmp.string(),
-                                                std::strerror(errno));
-            ::close(fd);
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            return std::unexpected(err);
-        }
-        written += (size_t)n;
-    }
-    ::fdatasync(fd);
-    ::close(fd);
+    // Write, flush to the platter, then replace. Without the flush the rename
+    // can land before the contents do, and a power cut leaves an empty sidecar
+    // next to a file that is mostly downloaded -- the exact case this is here to
+    // survive. Both steps are platform calls because both differ: Windows needs
+    // FlushFileBuffers, and a rename onto an existing file fails there outright.
+    if (auto wrote = plat::write_file_synced(tmp, body); !wrote)
+        return std::unexpected(wrote.error());
 
-    std::error_code ec;
-    std::filesystem::rename(tmp, target, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return std::unexpected(std::format("cannot replace {}: {}", target.string(),
-                                           ec.message()));
-    }
-    return {};
+    return plat::atomic_replace(tmp, target);
 }
 
 std::expected<Sidecar, std::string> Sidecar::load(const std::filesystem::path& output) {

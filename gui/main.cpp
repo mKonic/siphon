@@ -4,6 +4,7 @@
 // worth losing, and can be killed at any moment without touching a transfer.
 // Everything it knows it learned from the socket.
 
+#include "core/platform/platform.h"
 #include "gui/app_icon.h"
 #include "gui/daemon_link.h"
 #include "gui/main_window.h"
@@ -30,11 +31,24 @@ namespace {
 // Every "Download with siphon" click and every `siphon-gui` from a menu would
 // otherwise start a second copy with its own tray icon and its own subscription.
 // The second copy tells the first to show itself and exits.
-constexpr const char* kSingleInstanceKey = "siphon-gui-single-instance";
+//
+// Per *user*, not per machine. QLocalServer puts this in a shared directory
+// (/tmp on Linux), so a fixed name is one name for everybody logged in: the
+// second user's window would hand off to the first user's copy and exit, and
+// the removeServer below would try to unlink a socket it does not own. Neither
+// failure says anything about users.
+//
+// It also makes the name unpredictable enough to matter slightly -- a fixed
+// name in a world-writable directory can be squatted by anyone on the box,
+// which is a cheap way to stop siphon-gui ever opening.
+QString singleInstanceKey() {
+    return QStringLiteral("siphon-gui-%1")
+        .arg(QString::fromStdString(siphon::plat::user_tag()));
+}
 
 bool handOffToRunningInstance() {
     QLocalSocket socket;
-    socket.connectToServer(QLatin1String(kSingleInstanceKey));
+    socket.connectToServer(singleInstanceKey());
     if (!socket.waitForConnected(300)) return false;
     socket.write("show");
     socket.waitForBytesWritten(300);
@@ -45,10 +59,10 @@ QLocalServer* claimSingleInstance(MainWindow* window) {
     // A server left behind by a crash would refuse the name forever, and the
     // symptom -- "the window will not open" -- points nowhere near the cause.
     // Nothing answered on it a moment ago, so removing it is safe here.
-    QLocalServer::removeServer(QLatin1String(kSingleInstanceKey));
+    QLocalServer::removeServer(singleInstanceKey());
 
     auto* server = new QLocalServer(window);
-    if (!server->listen(QLatin1String(kSingleInstanceKey))) return server;
+    if (!server->listen(singleInstanceKey())) return server;
 
     QObject::connect(server, &QLocalServer::newConnection, window, [server, window] {
         QLocalSocket* client = server->nextPendingConnection();

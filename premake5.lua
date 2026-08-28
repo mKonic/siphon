@@ -45,12 +45,31 @@ workspace "Siphon"
                               -- is useless without a usable backtrace
     filter {}
 
+-- Platform halves.
+--
+-- Every file whose behaviour the operating system has an opinion about exists
+-- twice, as `<name>_posix.cpp` and `<name>_win32.cpp`, behind one shared header.
+-- The rule is enforced here rather than by discipline: both are matched by the
+-- `**` globs above, and exactly one is excluded per system, so a file that ends
+-- up in the wrong half fails to build instead of quietly doing nothing.
+--
+-- Adding a pair means adding no build rules at all -- the suffix is the whole
+-- registration. See design/porting-windows.md.
+local function platform_halves()
+    filter "system:windows"
+        removefiles { "**_posix.cpp" }
+    filter "not system:windows"
+        removefiles { "**_win32.cpp" }
+    filter {}
+end
+
 -- The engine. Everything that knows how to move bytes lives here and nothing
 -- here knows what a UI or a browser is -- the daemon, the CLI and the later GUI
 -- are all clients of this, which is what lets downloads outlive any of them.
 project "siphon-core"
     kind "StaticLib"
     files { "core/**.h", "core/**.cpp", "proto/**.h" }
+    platform_halves()
     refresh_version()
 
 -- The daemon. Owns the engine and the unix socket; started on demand by
@@ -59,6 +78,7 @@ project "siphon-core"
 project "siphond"
     kind "ConsoleApp"
     files { "daemon/**.h", "daemon/**.cpp" }
+    platform_halves()
     links { "siphon-core", "curl", "pthread" }
     refresh_version()
 
@@ -71,11 +91,12 @@ project "siphond"
 project "siphon-host"
     kind "ConsoleApp"
     files { "host/**.h", "host/**.cpp" }
-    -- siphon-core is a static library, so this pulls in the two objects the
-    -- relay actually uses (ipc, log) and nothing else. curl is deliberately
-    -- absent from this link line and should stay absent -- if it ever becomes
-    -- necessary here, something that belongs in the daemon has leaked into the
-    -- relay.
+    platform_halves()
+    -- siphon-core is a static library, so this pulls in the handful of objects
+    -- the relay actually uses (ipc, platform, log) and nothing else. curl is
+    -- deliberately absent from this link line and should stay absent -- if it
+    -- ever becomes necessary here, something that belongs in the daemon has
+    -- leaked into the relay.
     links { "siphon-core", "pthread" }
     refresh_version()
 
@@ -83,6 +104,7 @@ project "siphon-cli"
     kind "ConsoleApp"
     targetname "siphon"
     files { "cli/**.h", "cli/**.cpp" }
+    platform_halves()
     links { "siphon-core", "curl", "pthread" }
     refresh_version()
 
@@ -142,6 +164,7 @@ project "siphon-tests"
     -- the entry point (daemon/main.cpp) stays out, which is the whole reason
     -- this cannot just link siphond.
     files { "tests/**.h", "tests/**.cpp", "daemon/session.cpp", "daemon/manager.cpp" }
+    platform_halves()
     -- zlib is for the test server only: it has to be able to gzip a *range*
     -- response, which is the fault that makes byte offsets stop meaning file
     -- offsets. The engine never compresses anything.

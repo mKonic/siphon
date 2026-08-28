@@ -8,6 +8,8 @@
 //
 // Not used by siphon-host: the relay never parses a message, it forwards bytes.
 
+#include "core/platform/platform.h"
+
 #include <nlohmann/json.hpp>
 #include <functional>
 #include <optional>
@@ -48,10 +50,15 @@ public:
     // in pump() and never needs this; a GUI cannot block, so it arms a readiness
     // watcher on this and calls pump() only when there is a frame to read.
     //
-    // Watching it is not the same as owning it: reading from this fd directly
-    // would desynchronise the framing that request() depends on.
-    int fd() const { return m_fd; }
-    bool connected() const { return m_fd >= 0; }
+    // Watching it is not the same as owning it: reading from this handle
+    // directly would desynchronise the framing that request() depends on.
+    //
+    // Portability note: a Qt readiness watcher on this is a Linux-only trick.
+    // The Windows endpoint is a named pipe, which QSocketNotifier cannot watch;
+    // see design/porting-windows.md before using this from the desktop app on
+    // that side.
+    plat::Handle handle() const { return m_handle; }
+    bool connected() const { return m_handle != plat::kInvalidHandle; }
 
     // What the daemon said about itself during connect().
     const nlohmann::json& daemon_info() const { return m_daemon_info; }
@@ -59,7 +66,7 @@ public:
     const std::string& mismatch() const { return m_mismatch; }
 
 private:
-    int m_fd = -1;
+    plat::Handle m_handle = plat::kInvalidHandle;
     int m_next_id = 1;
     nlohmann::json m_daemon_info;
     std::string m_mismatch;
