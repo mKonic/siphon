@@ -55,6 +55,51 @@ sys.exit(0)
 PY
 check $? "the manifest or popup references files that are not there"
 
+# --- extension-relative URLs must go through runtime.getURL ----------------
+# A bare "icons/icon128.png" in the service worker resolves against the worker's
+# own location -- background/ -- so it asks for background/icons/icon128.png,
+# which is not there. chrome.notifications then rejects the whole notification
+# with "Unable to download all specified images": an uncaught rejection naming
+# no file, no notification and no cause, while the notification simply never
+# appears. Exactly the silent browser-side failure this suite exists for, and it
+# shipped once.
+python3 - "$EXT" <<'PYICON'
+import pathlib, re, sys
+worker = pathlib.Path(sys.argv[1]) / "background/service-worker.js"
+problems = []
+for match in re.finditer(r'iconUrl\s*:\s*(.+?)[,\n]', worker.read_text()):
+    value = match.group(1).strip()
+    if not value.startswith("chrome.runtime.getURL"):
+        problems.append(f"iconUrl must be chrome.runtime.getURL(...), got {value}")
+if problems:
+    print("       " + "\n       ".join(problems))
+    sys.exit(1)
+PYICON
+check $? "an extension-relative URL in the service worker would resolve under background/"
+
+# --- the popup must patch its list, not rebuild it -------------------------
+# It refreshes once a second while open. Clearing the <ul> and recreating every
+# node made it flicker: the clear happened *before* the await for the task list,
+# so the popup showed an empty list for the length of a round trip to the daemon
+# and then refilled. It also threw away focus, hover and text selection on every
+# tick. Neither shows up as an error anywhere -- it just looks broken.
+python3 - "$EXT" <<'PYPOPUP'
+import pathlib, re, sys
+popup = (pathlib.Path(sys.argv[1]) / "popup/popup.js").read_text()
+problems = []
+if not re.search(r'\bfunction reconcile\b', popup):
+    problems.append("no reconcile(): the list is expected to be patched by task id")
+for m in re.finditer(r'^\s*(\w+)\.(?:textContent|innerHTML)\s*=\s*""', popup, re.M):
+    # Clearing the actions span is fine -- it is rebuilt only when the verbs
+    # change. Clearing the task list is the bug.
+    if m.group(1) not in ("row.actions",) and "actions" not in m.group(1):
+        problems.append(f"{m.group(1)} is cleared wholesale; patch the list instead")
+if problems:
+    print("       " + "\n       ".join(problems))
+    sys.exit(1)
+PYPOPUP
+check $? "the popup rebuilds its task list instead of patching it, which flickers"
+
 # --- manifest shape ---------------------------------------------------------
 python3 - "$EXT" <<'PY'
 import json, pathlib, sys
@@ -214,6 +259,119 @@ fi
 # for a week, so replaying one would hand back a session that has since expired.
 grep -A20 "^async function refreshRestoredCredentials" "$WORKER" | grep -q "cookiesFor("
 check $? "refreshRestoredCredentials must read live cookies, not the capture store"
+
+# --- reveal must be feature-gated, and must name a task and not a path ------
+# The daemon opens a file manager on behalf of the browser, which is only safe
+# because the path is the daemon's own record of what it wrote. A `reveal` frame
+# carrying a path would move that decision into the extension, where a page can
+# reach it. The gate is the other half: an older daemon would answer the verb
+# with an error nobody sees, so the popup must not offer a clickable filename
+# against one.
+python3 - "$EXT" <<'PYREVEAL'
+import pathlib, re, sys
+ext = pathlib.Path(sys.argv[1])
+worker = (ext / "background/service-worker.js").read_text()
+problems = []
+
+case = re.search(r'case "reveal":(.*?)\n        case ', worker, re.S)
+if not case:
+    problems.append("the worker has no reveal case")
+else:
+    # Comments first: the case says out loud that it sends a task and never a
+    # path, and a check that reads the prose would fail on the explanation.
+    body = re.sub(r"//.*", "", case.group(1))
+    if "canReveal()" not in body:
+        problems.append("reveal is not gated on canReveal()")
+    if re.search(r'\bpath\b', body):
+        problems.append("a reveal frame must carry a task id, never a path")
+    if not re.search(r'type:\s*"reveal",\s*task:', body):
+        problems.append("reveal must send {type, task}")
+
+if problems:
+    print("       " + "\n       ".join(problems))
+    sys.exit(1)
+PYREVEAL
+check $? "the worker's reveal is ungated or sends a path"
+
+# The popup only makes a filename clickable when the daemon said it can show it
+# and the task has a file. A name that looks like a link and does nothing is
+# worse than one that never looked like a link.
+grep -q 'can.reveal && !!task.path' "$EXT/popup/popup.js"
+check $? "the popup makes a filename clickable without checking the daemon and the path"
+
+# --- clear all must not touch what is still downloading ---------------------
+# It is the friendliest-sounding verb in the extension and it removes rows in
+# bulk. The daemon decides what it clears, but the fallback for an older daemon
+# is a loop here, and that loop must work from a list fetched now and must take
+# only finished tasks -- a stale row saying "completed" is not a reason to
+# remove a download that has since been resumed.
+python3 - "$EXT" <<'PYCLEAR'
+import pathlib, re, sys
+ext = pathlib.Path(sys.argv[1])
+worker = (ext / "background/service-worker.js").read_text()
+popup = (ext / "popup/popup.js").read_text()
+problems = []
+
+fn = re.search(r"async function clearFinished\(\) \{(.*?)\n\}", worker, re.S)
+if not fn:
+    problems.append("the worker has no clearFinished()")
+else:
+    body = fn.group(1)
+    if "daemonHasFeature(FEATURE.ClearFinished)" not in body:
+        problems.append("clearFinished must ask the daemon for the verb first")
+    if 'type: "list"' not in body:
+        problems.append("the fallback must re-list rather than trust a drawn row")
+    if "FINISHED_STATES.has" not in body:
+        problems.append("the fallback must remove only finished tasks")
+
+# The two halves each carry the list of finished states; they must be the same
+# list, or the popup offers a Clear all that clears something else.
+def states(text, name):
+    m = re.search(name + r"\s*=\s*new Set\(\[(.*?)\]\)", text, re.S)
+    return sorted(re.findall(r'"(\w+)"', m.group(1))) if m else None
+
+a, b = states(worker, "FINISHED_STATES"), states(popup, "FINISHED")
+if a is None or b is None:
+    problems.append("one half does not name the finished states")
+elif a != b:
+    problems.append(f"finished states disagree: worker={a} popup={b}")
+
+if problems:
+    print("       " + "\n       ".join(problems))
+    sys.exit(1)
+PYCLEAR
+check $? "clear all could remove a task that is not finished"
+
+# The button has to be in the popup for any of that to be reachable.
+grep -q 'id="clear-all"' "$EXT/popup/popup.html"
+check $? "the popup has no Clear all button"
+grep -q '\$("clear-all").addEventListener' "$EXT/popup/popup.js"
+check $? "the Clear all button is not wired to anything"
+
+# --- hiding something actually hides it -------------------------------------
+# The popup shows and hides half of itself with the `hidden` property, and a CSS
+# rule giving an element its own `display` beats the browser's
+# `[hidden] { display: none }` without any error. That is how the Clear all
+# header went on sitting there saying "0 finished" after clearing everything.
+python3 - "$EXT/popup/popup.css" "$EXT/popup/popup.js" "$EXT/popup/popup.html" <<'PYHIDDEN'
+import re, sys
+css, js, html = (open(p).read() for p in sys.argv[1:4])
+problems = []
+
+# The blanket rule, which is what makes every other case safe.
+if not re.search(r"\[hidden\]\s*{[^}]*display:\s*none\s*!important", css):
+    problems.append("popup.css has no `[hidden] { display: none !important }` rule")
+
+# The rule only earns its keep if something actually relies on it: the popup
+# must still be hiding things from JavaScript for this to be the guard it is.
+if not re.search(r'\$\("[\w-]+"\)\.hidden\s*=', js):
+    problems.append("nothing in popup.js hides anything -- has this moved?")
+
+if problems:
+    print("       " + "\n       ".join(problems))
+    sys.exit(1)
+PYHIDDEN
+check $? "an element the popup hides would stay on screen"
 
 # --- javascript actually parses --------------------------------------------
 if command -v node >/dev/null 2>&1; then

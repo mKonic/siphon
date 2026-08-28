@@ -18,13 +18,19 @@ const HOST_ID = "com.siphon.host";
 // --- protocol ---------------------------------------------------------------
 // Must match proto/siphon_proto.h. The daemon compares this for exact equality
 // and names whichever half is out of date.
-const PROTOCOL = 180;               // 1.8.0, packed major*100 + minor*10 + patch
+const PROTOCOL = 190;               // 1.9.0, packed major*100 + minor*10 + patch
 const FEATURE = {
   HttpDownload: 0, Resume: 1, DynamicSegments: 2, HeaderReplay: 3,
   SpeedLimit: 4, Persistence: 5, CredentialRefresh: 6, CategoryFolders: 7,
   CategoryRules: 8, MediaDownload: 9, RetrySurvival: 10, PushedBytes: 11,
-  Mirrors: 12,
+  Mirrors: 12, ClearFinished: 13, Reveal: 14,
 };
+
+// The states a task can be in and be done with. The daemon owns this list --
+// `clear` decides for itself which tasks it takes -- and this copy exists only
+// so the popup can say whether there is anything to clear, and so the fallback
+// below can do the same job against a daemon too old to have the verb.
+const FINISHED_STATES = new Set(["completed", "failed", "cancelled"]);
 
 // Written by scripts/pack-extension.sh from scripts/version.sh; the fallback is
 // the "this build does not know what it is" sentinel, never a plausible number.
@@ -95,6 +101,12 @@ function onNativeMessage(message) {
     if (message.error) known.error = message.error;
     tasks.set(message.id, known);
     onTaskStateChanged(known);
+    updateBadge();
+  } else if (message.type === "task-gone") {
+    // Removed by another client -- a `siphon clear` from a shell, or the
+    // desktop app. The badge counts what this map holds, so a task left in it
+    // is one this popup would keep drawing.
+    for (const id of message.ids ?? []) tasks.delete(id);
     updateBadge();
   } else if (message.connected === false) {
     // siphon-host could not reach siphond and said so rather than just closing.
@@ -206,6 +218,43 @@ function daemonHasFeature(feature) {
 // every use of it is exactly the case a feature bit gets wrong.
 function daemonHasMedia() {
   return daemonHasFeature(FEATURE.MediaDownload) && daemon?.media === true;
+}
+
+// Whether siphond can show a file in the desktop's file manager. Only siphond
+// can: an extension has no way to open one, which is the whole reason this is a
+// round trip and not a link. Feature-gated rather than version-gated so an older
+// daemon gets no clickable filename instead of an error nobody asked for.
+function canReveal() {
+  return daemonHasFeature(FEATURE.Reveal);
+}
+
+// Forget every finished task. Against a daemon that has the verb this is one
+// request and the daemon decides what "finished" means; against an older one it
+// is the same job done from here.
+//
+// The fallback works from a list fetched *now*, not from whatever the popup last
+// drew: a download that finished a second ago belongs in the sweep, and one that
+// is still running must not be removed because a stale row said it was done.
+async function clearFinished() {
+  if (daemonHasFeature(FEATURE.ClearFinished)) {
+    const reply = await send({ type: "clear" });
+    if (!reply.ok) throw new Error(reply.error ?? "siphond would not clear the list");
+    const removed = reply.removed ?? [];
+    for (const id of removed) tasks.delete(id);
+    return removed.length;
+  }
+
+  const listing = await send({ type: "list" });
+  const finished = (listing.tasks ?? []).filter((t) => FINISHED_STATES.has(t.state));
+  let cleared = 0;
+  for (const task of finished) {
+    const reply = await send({ type: "remove", task: task.id });
+    if (reply.ok) {
+      tasks.delete(task.id);
+      cleared += 1;
+    }
+  }
+  return cleared;
 }
 
 // Hidden rather than shown-and-refused. Offering "Download media" on a machine
@@ -325,7 +374,14 @@ async function sendToSiphon(url, { filename = "", referrer = "", finalUrl = "",
 function notify(title, message) {
   chrome.notifications.create({
     type: "basic",
-    iconUrl: "icons/icon128.png",
+    // runtime.getURL, not the bare path. A relative URL here resolves against
+    // the *service worker's* location -- background/ -- so "icons/icon128.png"
+    // asks for background/icons/icon128.png, which does not exist. Chrome then
+    // rejects the whole notification with "Unable to download all specified
+    // images", an uncaught rejection that names no file and no notification, so
+    // it reads like a broken image rather than a wrong path. The notification
+    // simply never appears.
+    iconUrl: chrome.runtime.getURL("icons/icon128.png"),
     title,
     message,
   });
@@ -654,6 +710,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             daemon,
             headerReplay: daemonHasFeature(FEATURE.HeaderReplay),
             media: daemonHasMedia(),
+            // The popup makes a filename clickable on this. Doing that against
+            // a daemon that would refuse the verb is offering something that
+            // does not work, which is worse than not offering it.
+            reveal: canReveal(),
           });
           return;
         case "list":
@@ -677,6 +737,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             ok: true,
             task: await sendToSiphon(message.url, { kind: message.kind ?? "http" }),
           });
+          return;
+        case "clear":
+          sendResponse({ ok: true, cleared: await clearFinished() });
+          return;
+        case "reveal":
+          // The task id, never a path. siphond opens what its own record says
+          // it wrote, so nothing here -- and nothing a page could talk this
+          // extension into -- chooses which location gets opened.
+          //
+          // Two separate refusals, because they need two different remedies and
+          // the popup shows whichever comes back verbatim. A daemon that is not
+          // there is not an old daemon.
+          if (!daemon) await handshake();
+          if (!daemon) throw new Error("siphond is not running");
+          if (!canReveal()) {
+            throw new Error("this siphond cannot open a file manager — update siphond");
+          }
+          sendResponse(await send({ type: "reveal", task: message.task }));
           return;
         case "pause":
         case "resume":

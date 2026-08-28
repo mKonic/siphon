@@ -26,6 +26,13 @@
 
 * { box-sizing: border-box; }
 
+/* The popup shows and hides half of itself with the `hidden` property, and a
+   rule that gives an element its own `display` silently beats the browser's
+   `[hidden] { display: none }` -- which is how the Clear all header went on
+   sitting there saying "0 finished" after it had cleared everything. Stated
+   once, here, so the next element to grow a `display` does not repeat it. */
+[hidden] { display: none !important; }
+
 body {
   width: 380px;
   margin: 0;
@@ -99,6 +106,24 @@ button {
 button:hover { border-color: var(--accent); }
 button:disabled { opacity: 0.5; cursor: default; }
 
+.notice {
+  margin: 8px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--track);
+  font-size: 11px;
+}
+.notice--bad { color: var(--bad); }
+
+#list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0 2px;
+}
+#clear-all { padding: 2px 8px; font-size: 11px; }
+
 #tasks { list-style: none; margin: 0; padding: 0; }
 
 .task {
@@ -120,6 +145,12 @@ button:disabled { opacity: 0.5; cursor: default; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Clickable only when siphond can actually open a file manager and the task
+   has a file to show -- see updateRow. A filename that looks like a link and
+   does nothing is worse than one that never looked like a link. */
+.task__name--reveal { cursor: pointer; }
+.task__name--reveal:hover { color: var(--accent); text-decoration: underline; }
 
 .task__state { color: var(--muted); font-size: 11px; white-space: nowrap; }
 

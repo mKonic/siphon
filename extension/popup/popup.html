@@ -30,6 +30,19 @@
     This is a media page — hand it to yt-dlp
   </label>
 
+  <!-- What a click on a filename did, and anything Clear all has to say.
+       Transient and out of the way: neither is worth a dialog, and neither
+       belongs in the row's error line, which is the download's own failure. -->
+  <p id="notice" class="notice" hidden></p>
+
+  <!-- Only when there is something to clear. The count is there because "Clear
+       all" leaves running downloads alone, and a button that removes four rows
+       out of six needs to have said which four before it does it. -->
+  <div id="list-head" hidden>
+    <span id="finished-count" class="hint"></span>
+    <button id="clear-all" title="Remove finished downloads from the list. Anything still downloading keeps going, and the files stay where they are.">Clear all</button>
+  </div>
+
   <ul id="tasks"></ul>
   <p id="empty" class="hint" hidden>Nothing downloading.</p>
 
