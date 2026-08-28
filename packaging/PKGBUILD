@@ -1,0 +1,69 @@
+# Maintainer: mkonic <mkonic676@gmail.com>
+#
+# The system-wide path on Arch. Build from a checkout with:
+#
+#   cd packaging && makepkg -si
+#
+# pacman then owns every installed file, resolves the dependencies, and removes
+# it cleanly -- none of which install.sh can do. Use install.sh instead when you
+# want the install to track a clone you keep pulling.
+#
+# One thing a package cannot do for you: the *browser* half. A package installs
+# the system-wide native messaging manifests for Chrome and Chromium, but the
+# extension itself is still loaded unpacked from /usr/share/siphon/extension,
+# and Brave, Edge and Vivaldi read per-user manifest directories that no package
+# may write to. Run ../install.sh (no --system) as the browsing user for those.
+pkgname=siphon
+# Replaced by pkgver() below on every makepkg run; never edited by hand.
+pkgver=0
+pkgrel=1
+pkgdesc='Fast download manager with a Chrome bridge'
+arch=('x86_64' 'aarch64')
+url='https://github.com/mKonic/siphon'
+license=('GPL-3.0-or-later')
+
+depends=('curl' 'gcc-libs')
+makedepends=('premake' 'python' 'pkgconf')
+# qt6-base is found at build time and the desktop app is skipped without it, so
+# it is optional rather than a hard dependency. yt-dlp likewise: siphond looks
+# it up on every request instead of caching, so installing it later takes effect
+# with no rebuild.
+optdepends=('qt6-base: the siphon-gui desktop app'
+            'yt-dlp: hand media pages to a second kind of task')
+# zlib is for the test server only -- it has to be able to gzip a *range*
+# response, which is the fault that makes byte offsets stop meaning file
+# offsets. The engine never compresses anything.
+checkdepends=('zlib')
+
+source=()
+sha256sums=()
+
+# Built from the working tree this PKGBUILD sits in, not from a release tarball.
+_srcdir="$(cd "$(dirname "$BASH_SOURCE")/.." && pwd)"
+
+# The same git-derived version the binaries report, in the form pacman orders
+# upgrades by. scripts/version.sh is the only place the formula lives.
+pkgver() {
+	"$_srcdir/scripts/version.sh" pkgver
+}
+
+build() {
+	cd "$_srcdir"
+	premake5 gmake
+	make -C build -j"$(nproc)" config=release
+}
+
+check() {
+	cd "$_srcdir"
+	# The unit suite only. Hermetic: it redirects HOME and XDG_STATE_HOME at
+	# its own temporary directory and serves every request from a test server
+	# in-process, so it needs no network and touches nothing outside itself.
+	./bin/Release/siphon-tests
+}
+
+package() {
+	cd "$_srcdir"
+	# --destdir forces system scope and copies rather than links, so nothing
+	# lands in a $HOME and no installed file points into this build tree.
+	./install.sh --destdir "$pkgdir" --prefix /usr --skip-build --skip-tests
+}

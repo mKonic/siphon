@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=siphon
+GenericName=Download Manager
+Comment=Fast, resumable downloads
+# The bare name; install.sh rewrites this to an absolute path, because a
+# session's PATH is not the shell's and ~/.local/bin is not always on it.
+Exec=siphon-gui %u
+Icon=siphon
+Terminal=false
+Categories=Network;FileTransfer;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+# What a Wayland compositor matches the window against. Getting it wrong means
+# the launcher shows a second, iconless entry while the app is running.
+StartupWMClass=siphon-gui
