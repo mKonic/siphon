@@ -50,6 +50,9 @@ int usage(int code) {
         "  resume <id>           continue a paused or failed task\n"
         "  cancel <id>           stop it and discard the partial file\n"
         "  remove <id>           forget a finished task\n"
+        "  clear                 forget every finished task at once. Running,\n"
+        "                        queued and paused ones are left alone\n"
+        "  reveal <id>           show the file in the desktop's file manager\n"
         "  credentials <id> [options]\n"
         "                        re-supply the request context of a task that\n"
         "                        lost it across a restart (see `list`)\n"
@@ -519,6 +522,39 @@ int cmd_task_verb(const char* verb, int argc, char** argv) {
     return 0;
 }
 
+int cmd_clear() {
+    Client client;
+    std::string error;
+    if (!open_client(client, error)) {
+        std::fprintf(stderr, "siphon: %s\n", error.c_str());
+        return 1;
+    }
+
+    json req;
+    req["type"] = P::msg::kClear;
+    auto reply = client.request(std::move(req), error);
+    if (!reply) {
+        std::fprintf(stderr, "siphon: %s\n", error.c_str());
+        return 1;
+    }
+    if (!reply->value("ok", false)) {
+        std::fprintf(stderr, "siphon: %s\n",
+                     reply->value("error", std::string("failed")).c_str());
+        return 1;
+    }
+
+    const auto removed = reply->value("removed", std::vector<int>{});
+    // Naming a count of nothing as "cleared 0 tasks" reads like a failure. Say
+    // what was true instead: there was nothing to clear.
+    if (removed.empty()) {
+        std::printf("nothing finished to clear\n");
+        return 0;
+    }
+    std::printf("cleared %zu task%s\n", removed.size(),
+                removed.size() == 1 ? "" : "s");
+    return 0;
+}
+
 int cmd_watch() {
     Client client;
     std::string error;
@@ -571,7 +607,9 @@ int main(int argc, char** argv) {
     if (cmd == "limit") return cmd_limit(argc, argv);
     if (cmd == "credentials") return cmd_credentials(argc, argv);
     if (cmd == "config") return cmd_config(argc, argv);
-    if (cmd == "pause" || cmd == "resume" || cmd == "cancel" || cmd == "remove")
+    if (cmd == "clear") return cmd_clear();
+    if (cmd == "pause" || cmd == "resume" || cmd == "cancel" ||
+        cmd == "remove" || cmd == "reveal")
         return cmd_task_verb(cmd.c_str(), argc, argv);
 
     std::fprintf(stderr, "siphon: unknown command '%s'\n\n", cmd.c_str());
